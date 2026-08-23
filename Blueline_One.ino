@@ -18,40 +18,9 @@
 #define BLUELINE_HAS_XPOWERS 1
 
 // =====================================================
-// BlueLine One LVGL Clean v42 BLE Scan Positions Match Main
+// BlueLine One LVGL Clean v138 BLE Scan Positions Match Main
 // =====================================================
-// Updates:
-// - Battery icon white dashboard style
-// - Battery fill uses 1/4 segments
-// - Fill color changes red / yellow / green by voltage
-// - Battery icon moved up
-// - Battery title 32 font
-// - Battery voltage 72 font, lowercase v
-// - Speed title 32 font
-// - Speed number 72 font
-// - MPH/KPH 32 font
-// - RPM title 32 font, always white
-// - RPM number 72 font, always white
-// - BT hold 3 sec = BLE menu
-// - Gear hold 3 sec = shift setup
-// - MPH/KPH hold 3 sec = unit switch
-// - Tap +/- = 25 RPM
-// - Hold +/- = 250 RPM repeat
-// - BLE scan menu shows top scored devices
-// - Tap scan result to connect
-// - Live OBD polling for battery voltage, RPM, and speed
-// - No demo data; gauges show dashes when disconnected
-// - Demo values removed: gauges show placeholders until live OBD data arrives
-// - BLE main menu uses 2x2 circular buttons
-// - Added Intake Air Temperature gauge
-// - Added MAF / Airflow gauge
-// - Added coolant temperature gauge using OBD PID 0105
-// - Coolant temp unit toggles Fahrenheit/Celsius by 3-sec hold
-// - RPM placeholder ---- uses gray when inactive/disconnected
-// - Shift setup uses 3x2 circular buttons
-// - FORGET shows NO SAVED DEVICE / SCAN FIRST if nothing is saved
-// - After FORGET, BLE status returns to CONNECTED/DISCONNECTED instead of DEVICE REMOVED
-// =====================================================
+
 
 // =====================================================
 // Fonts
@@ -145,8 +114,10 @@ const unsigned long TOUCH_RELEASE_GRACE = 180;
 #define LONG_TARGET_UNIT  3
 #define LONG_TARGET_COOLANT_UNIT 4
 #define LONG_TARGET_INTAKE_AIR_UNIT 5
+#define LONG_TARGET_MPG_UNIT 6
 #define LONG_TARGET_MPG_RESET 7
 #define LONG_TARGET_TPMS_UNIT 8
+#define LONG_TARGET_AIRFLOW_UNIT 9
 
 int longPressTarget = LONG_TARGET_NONE;
 
@@ -417,6 +388,20 @@ const unsigned long MPG_AVERAGE_SAVE_INTERVAL = 60000;
 
 int speedUnitMode = SPEED_UNIT_MPH;
 
+#define MPG_UNIT_MPG 0
+#define MPG_UNIT_KML 1
+
+int mpgUnitMode = MPG_UNIT_MPG;
+
+#define AIRFLOW_UNIT_GPS 0
+#define AIRFLOW_UNIT_LPS 1
+
+int airflowUnitMode = AIRFLOW_UNIT_GPS;
+
+// Approximate standard air density at 20 C and sea level.
+// MAF is measured in g/s; L/s is an estimated volume-flow display.
+const float STANDARD_AIR_DENSITY_G_PER_L = 1.2041f;
+
 #define TEMP_UNIT_F 0
 #define TEMP_UNIT_C 1
 
@@ -518,6 +503,8 @@ void saveMpgAverageSettings();
 void loadSettings();
 void saveRingSettings();
 void saveSpeedSettings();
+void saveMpgUnitSettings();
+void saveAirflowUnitSettings();
 void saveCoolantUnitSettings();
 void saveIntakeAirUnitSettings();
 void saveTpmsUnitSettings();
@@ -2337,20 +2324,31 @@ void showAirflowGauge()
 
   createLabel(contentLayer, "AIRFLOW", &Xolonium_pn4D32pt7b, highlight, 0, -120);
 
+  // Keep the OBD-II MAF value internally in grams per second.
+  // L/s is an estimated display conversion using standard air density.
   uint32_t airflowColor = getAirflowColor(liveMafGps, hasLiveMaf);
+
+  float airflowDisplay = liveMafGps;
+  const char *airflowUnitText = "g/s";
+
+  if (airflowUnitMode == AIRFLOW_UNIT_LPS)
+  {
+    airflowDisplay = liveMafGps / STANDARD_AIR_DENSITY_G_PER_L;
+    airflowUnitText = "L/s";
+  }
 
   char mafText[24];
 
   if (hasLiveMaf)
   {
-    snprintf(mafText, sizeof(mafText), "%.1f g/s", liveMafGps);
+    snprintf(mafText, sizeof(mafText), "%.1f %s", airflowDisplay, airflowUnitText);
   }
   else
   {
-    snprintf(mafText, sizeof(mafText), "--.- g/s");
+    snprintf(mafText, sizeof(mafText), "--.- %s", airflowUnitText);
   }
 
-  // MAF value and unit together, same 72pt font, centered like the other gauges.
+  // MAF value and selected unit together, same 72pt font, centered.
   createLabel(contentLayer, mafText, &Xolonium_pn4D72pt7b, airflowColor, 0, -30);
 
   drawAirflowIcon(airflowColor);
@@ -2428,18 +2426,26 @@ void showMpgGauge()
   int mode = getCurrentRingColor();
   uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "MPG", &Xolonium_pn4D32pt7b, highlight, 0, -120);
+  const char *unitTitle = mpgUnitMode == MPG_UNIT_KML ? "km/L" : "MPG";
+  createLabel(contentLayer, unitTitle, &Xolonium_pn4D32pt7b, highlight, 0, -120);
 
-  // Top value: instant MPG in 72pt, centered with no label.
+  // Keep all fuel-economy calculations internally in MPG.
+  // km/L is display-only: 1 MPG = 0.425144 km/L.
   float instantMpg = 0.0;
   bool hasInstantMpg = calculateInstantMpg(instantMpg);
   uint32_t instantColor = getMpgColor(instantMpg, hasInstantMpg);
+
+  float instantDisplay = instantMpg;
+  if (mpgUnitMode == MPG_UNIT_KML)
+  {
+    instantDisplay = instantMpg * 0.425144f;
+  }
 
   char instantText[16];
 
   if (hasInstantMpg)
   {
-    snprintf(instantText, sizeof(instantText), "%.1f", instantMpg);
+    snprintf(instantText, sizeof(instantText), "%.1f", instantDisplay);
   }
   else
   {
@@ -2448,16 +2454,22 @@ void showMpgGauge()
 
   createLabel(contentLayer, instantText, &Xolonium_pn4D72pt7b, instantColor, 0, -60);
 
-  // Lower value: average MPG with "avg" inline, centered as one label.
+  // Lower value: trip average. Internally remains MPG and converts only for display.
   float averageMpg = 0.0;
   bool hasAverageMpg = calculateAverageMpg(averageMpg);
   uint32_t averageColor = getMpgColor(averageMpg, hasAverageMpg);
+
+  float averageDisplay = averageMpg;
+  if (mpgUnitMode == MPG_UNIT_KML)
+  {
+    averageDisplay = averageMpg * 0.425144f;
+  }
 
   char averageText[24];
 
   if (hasAverageMpg)
   {
-    snprintf(averageText, sizeof(averageText), "%.1f avg", averageMpg);
+    snprintf(averageText, sizeof(averageText), "%.1f avg", averageDisplay);
   }
   else
   {
@@ -4960,6 +4972,8 @@ void loadSettings()
   chronoRingColor = prefs.getInt("chronoRing", RING_BLUE);
   tpmsRingColor = prefs.getInt("tpmsRing", RING_CYAN);
   speedUnitMode = prefs.getInt("speedUnit", SPEED_UNIT_MPH);
+  mpgUnitMode = prefs.getInt("mpgUnit", MPG_UNIT_MPG);
+  airflowUnitMode = prefs.getInt("airflowUnit", AIRFLOW_UNIT_GPS);
   coolantUnitMode = prefs.getInt("coolantUnit", TEMP_UNIT_F);
   intakeAirUnitMode = prefs.getInt("intakeUnit", TEMP_UNIT_F);
   tpmsUnitMode = prefs.getInt("tpmsUnit", TPMS_UNIT_PSI);
@@ -5004,6 +5018,16 @@ void loadSettings()
   if (speedUnitMode != SPEED_UNIT_MPH && speedUnitMode != SPEED_UNIT_KPH)
   {
     speedUnitMode = SPEED_UNIT_MPH;
+  }
+
+  if (mpgUnitMode != MPG_UNIT_MPG && mpgUnitMode != MPG_UNIT_KML)
+  {
+    mpgUnitMode = MPG_UNIT_MPG;
+  }
+
+  if (airflowUnitMode != AIRFLOW_UNIT_GPS && airflowUnitMode != AIRFLOW_UNIT_LPS)
+  {
+    airflowUnitMode = AIRFLOW_UNIT_GPS;
   }
 
   if (coolantUnitMode != TEMP_UNIT_F && coolantUnitMode != TEMP_UNIT_C)
@@ -5052,6 +5076,20 @@ void saveSpeedSettings()
 {
   prefs.begin("blueline", false);
   prefs.putInt("speedUnit", speedUnitMode);
+  prefs.end();
+}
+
+void saveMpgUnitSettings()
+{
+  prefs.begin("blueline", false);
+  prefs.putInt("mpgUnit", mpgUnitMode);
+  prefs.end();
+}
+
+void saveAirflowUnitSettings()
+{
+  prefs.begin("blueline", false);
+  prefs.putInt("airflowUnit", airflowUnitMode);
   prefs.end();
 }
 
@@ -5248,8 +5286,26 @@ int getLongPressTargetFromStart(int x, int y)
     }
   }
 
+  if (currentScreen == SCREEN_AIRFLOW)
+  {
+    // Long-press the airflow value to switch g/s <-> L/s.
+    if (isInRect(x, y, 70, 135, 326, 160))
+    {
+      Serial.println("Long press target = AIRFLOW UNIT");
+      return LONG_TARGET_AIRFLOW_UNIT;
+    }
+  }
+
   if (currentScreen == SCREEN_MPG)
   {
+    // Long-press the MPG / km/L title to switch fuel-economy units.
+    if (isInRect(x, y, 90, 55, 286, 90))
+    {
+      Serial.println("Long press target = MPG UNIT");
+      return LONG_TARGET_MPG_UNIT;
+    }
+
+    // Long-press the main/average value area to reset the saved MPG trip average.
     if (isInRect(x, y, 80, 145, 306, 145))
     {
       Serial.println("Long press target = MPG RESET");
@@ -5333,6 +5389,26 @@ void triggerLongPressTarget()
 
     intakeAirUnitMode = intakeAirUnitMode == TEMP_UNIT_F ? TEMP_UNIT_C : TEMP_UNIT_F;
     saveIntakeAirUnitSettings();
+    redrawUI();
+    return;
+  }
+
+  if (longPressTarget == LONG_TARGET_AIRFLOW_UNIT)
+  {
+    Serial.println("Airflow unit long press triggered");
+
+    airflowUnitMode = airflowUnitMode == AIRFLOW_UNIT_GPS ? AIRFLOW_UNIT_LPS : AIRFLOW_UNIT_GPS;
+    saveAirflowUnitSettings();
+    redrawUI();
+    return;
+  }
+
+  if (longPressTarget == LONG_TARGET_MPG_UNIT)
+  {
+    Serial.println("MPG unit long press triggered");
+
+    mpgUnitMode = mpgUnitMode == MPG_UNIT_MPG ? MPG_UNIT_KML : MPG_UNIT_MPG;
+    saveMpgUnitSettings();
     redrawUI();
     return;
   }
