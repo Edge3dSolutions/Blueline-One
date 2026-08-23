@@ -18,7 +18,7 @@
 #define BLUELINE_HAS_XPOWERS 1
 
 // =====================================================
-// BlueLine One LVGL Clean v138 BLE Scan Positions Match Main
+// BlueLine One LVGL Clean v139 BLE Scan Positions Match Main
 // =====================================================
 
 
@@ -389,7 +389,7 @@ const unsigned long MPG_AVERAGE_SAVE_INTERVAL = 60000;
 int speedUnitMode = SPEED_UNIT_MPH;
 
 #define MPG_UNIT_MPG 0
-#define MPG_UNIT_KML 1
+#define MPG_UNIT_L_PER_100KM 1
 
 int mpgUnitMode = MPG_UNIT_MPG;
 
@@ -2426,19 +2426,19 @@ void showMpgGauge()
   int mode = getCurrentRingColor();
   uint32_t highlight = getRingHighlightColor(mode);
 
-  const char *unitTitle = mpgUnitMode == MPG_UNIT_KML ? "km/L" : "MPG";
+  const char *unitTitle = mpgUnitMode == MPG_UNIT_L_PER_100KM ? "L/100km" : "MPG";
   createLabel(contentLayer, unitTitle, &Xolonium_pn4D32pt7b, highlight, 0, -120);
 
   // Keep all fuel-economy calculations internally in MPG.
-  // km/L is display-only: 1 MPG = 0.425144 km/L.
+  // L/100 km is display-only: L/100 km = 235.214583 / MPG.
   float instantMpg = 0.0;
   bool hasInstantMpg = calculateInstantMpg(instantMpg);
   uint32_t instantColor = getMpgColor(instantMpg, hasInstantMpg);
 
   float instantDisplay = instantMpg;
-  if (mpgUnitMode == MPG_UNIT_KML)
+  if (mpgUnitMode == MPG_UNIT_L_PER_100KM && hasInstantMpg && instantMpg > 0.01f)
   {
-    instantDisplay = instantMpg * 0.425144f;
+    instantDisplay = 235.214583f / instantMpg;
   }
 
   char instantText[16];
@@ -2460,9 +2460,9 @@ void showMpgGauge()
   uint32_t averageColor = getMpgColor(averageMpg, hasAverageMpg);
 
   float averageDisplay = averageMpg;
-  if (mpgUnitMode == MPG_UNIT_KML)
+  if (mpgUnitMode == MPG_UNIT_L_PER_100KM && hasAverageMpg && averageMpg > 0.01f)
   {
-    averageDisplay = averageMpg * 0.425144f;
+    averageDisplay = 235.214583f / averageMpg;
   }
 
   char averageText[24];
@@ -5020,7 +5020,7 @@ void loadSettings()
     speedUnitMode = SPEED_UNIT_MPH;
   }
 
-  if (mpgUnitMode != MPG_UNIT_MPG && mpgUnitMode != MPG_UNIT_KML)
+  if (mpgUnitMode != MPG_UNIT_MPG && mpgUnitMode != MPG_UNIT_L_PER_100KM)
   {
     mpgUnitMode = MPG_UNIT_MPG;
   }
@@ -5298,7 +5298,7 @@ int getLongPressTargetFromStart(int x, int y)
 
   if (currentScreen == SCREEN_MPG)
   {
-    // Long-press the MPG / km/L title to switch fuel-economy units.
+    // Long-press the MPG / L/100km title to switch fuel-economy units.
     if (isInRect(x, y, 90, 55, 286, 90))
     {
       Serial.println("Long press target = MPG UNIT");
@@ -5407,7 +5407,7 @@ void triggerLongPressTarget()
   {
     Serial.println("MPG unit long press triggered");
 
-    mpgUnitMode = mpgUnitMode == MPG_UNIT_MPG ? MPG_UNIT_KML : MPG_UNIT_MPG;
+    mpgUnitMode = mpgUnitMode == MPG_UNIT_MPG ? MPG_UNIT_L_PER_100KM : MPG_UNIT_MPG;
     saveMpgUnitSettings();
     redrawUI();
     return;
