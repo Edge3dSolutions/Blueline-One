@@ -18,7 +18,7 @@
 #define BLUELINE_HAS_XPOWERS 1
 
 // =====================================================
-// BlueLine One LVGL Clean v139 BLE Scan Positions Match Main
+// BlueLine One LVGL Clean v142 BLE Multi-Profile Compatibility
 // =====================================================
 
 
@@ -242,6 +242,7 @@ int tpmsDebugStep = 0;
 unsigned long lastTpmsDebugPollTime = 0;
 const unsigned long TPMS_DEBUG_POLL_INTERVAL = 1500;
 
+
 // =====================================================
 // Chronograph / Tachymetre
 // =====================================================
@@ -285,10 +286,37 @@ bool obdReady = false;
 bool bleStarted = false;
 
 BLEClient *bleClient = nullptr;
-BLERemoteCharacteristic *obdCharacteristic = nullptr;
+BLERemoteCharacteristic *obdCharacteristic = nullptr;      // notify / RX characteristic
+BLERemoteCharacteristic *obdWriteCharacteristic = nullptr; // write / TX characteristic
 
-BLEUUID OBD_SERVICE_UUID("0000ffe0-0000-1000-8000-00805f9b34fb");
-BLEUUID OBD_CHAR_UUID("0000ffe1-0000-1000-8000-00805f9b34fb");
+// =====================================================
+// BLE OBD Profiles
+// =====================================================
+//
+// Different BLE ELM327-style adapters expose different GATT layouts.
+// BlueLine One v141 automatically tries several common profiles.
+//
+// Profile 1: FFE0 / FFE1 shared RX+TX (LELink-style)
+// Profile 2: FFF0 / FFF1 notify / FFF2 write
+// Profile 3: 18F0 / 2AF0 notify / 2AF1 write
+// Profile 4: Nordic UART Service (NUS)
+
+BLEUUID BLE_SERVICE_FFE0("0000ffe0-0000-1000-8000-00805f9b34fb");
+BLEUUID BLE_CHAR_FFE1("0000ffe1-0000-1000-8000-00805f9b34fb");
+
+BLEUUID BLE_SERVICE_FFF0("0000fff0-0000-1000-8000-00805f9b34fb");
+BLEUUID BLE_CHAR_FFF1("0000fff1-0000-1000-8000-00805f9b34fb");
+BLEUUID BLE_CHAR_FFF2("0000fff2-0000-1000-8000-00805f9b34fb");
+
+BLEUUID BLE_SERVICE_18F0("000018f0-0000-1000-8000-00805f9b34fb");
+BLEUUID BLE_CHAR_2AF0("00002af0-0000-1000-8000-00805f9b34fb");
+BLEUUID BLE_CHAR_2AF1("00002af1-0000-1000-8000-00805f9b34fb");
+
+BLEUUID BLE_SERVICE_NUS("6e400001-b5a3-f393-e0a9-e50e24dcca9");
+BLEUUID BLE_CHAR_NUS_RX("6e400002-b5a3-f393-e0a9-e50e24dcca9"); // app writes to adapter
+BLEUUID BLE_CHAR_NUS_TX("6e400003-b5a3-f393-e0a9-e50e24dcca9"); // adapter notifies app
+
+String connectedBleProfile = "";
 
 #define BLE_MAX_RESULTS 8
 
@@ -541,6 +569,14 @@ void sortBleResults();
 bool connectToBleResult(int index, int failReturnState = BLE_MENU_SELECT);
 bool connectToSavedBle();
 bool connectToSavedBleQuiet();
+bool configureObdBleProfile();
+bool tryObdBleProfile(
+  const char *profileName,
+  BLEUUID serviceUuid,
+  BLEUUID notifyUuid,
+  BLEUUID writeUuid,
+  bool sharedCharacteristic
+);
 void handleAutoReconnect();
 void disconnectBle();
 String shortenBleName(String name, int maxLen);
@@ -3315,6 +3351,7 @@ int scoreBleDevice(BLEAdvertisedDevice device)
   if (lowerName.indexOf("obdii") >= 0) score += 100;
   if (lowerName.indexOf("obd") >= 0) score += 90;
   if (lowerName.indexOf("elm") >= 0) score += 70;
+  if (lowerName.indexOf("brom") >= 0) score += 70;
   if (lowerName.indexOf("car") >= 0) score += 30;
 
   // =====================================================
@@ -3323,7 +3360,10 @@ int scoreBleDevice(BLEAdvertisedDevice device)
 
   if (device.haveServiceUUID())
   {
-    if (device.isAdvertisingService(OBD_SERVICE_UUID))
+    if (device.isAdvertisingService(BLE_SERVICE_FFE0) ||
+        device.isAdvertisingService(BLE_SERVICE_FFF0) ||
+        device.isAdvertisingService(BLE_SERVICE_18F0) ||
+        device.isAdvertisingService(BLE_SERVICE_NUS))
     {
       score += 120;
     }
@@ -3354,8 +3394,12 @@ int scoreBleDevice(BLEAdvertisedDevice device)
       score += 25;
     }
 
-    // If it advertises the OBD service, it is probably important
-    if (device.haveServiceUUID() && device.isAdvertisingService(OBD_SERVICE_UUID))
+    // If it advertises one of the supported OBD/UART services, keep it competitive.
+    if (device.haveServiceUUID() &&
+        (device.isAdvertisingService(BLE_SERVICE_FFE0) ||
+         device.isAdvertisingService(BLE_SERVICE_FFF0) ||
+         device.isAdvertisingService(BLE_SERVICE_18F0) ||
+         device.isAdvertisingService(BLE_SERVICE_NUS)))
     {
       score += 50;
     }
@@ -3489,6 +3533,137 @@ void disconnectBle()
   clearLiveData();
 }
 
+bool tryObdBleProfile(
+  const char *profileName,
+  BLEUUID serviceUuid,
+  BLEUUID notifyUuid,
+  BLEUUID writeUuid,
+  bool sharedCharacteristic
+)
+{
+  if (bleClient == nullptr || !bleClient->isConnected())
+  {
+    return false;
+  }
+
+  Serial.print("[BLE PROFILE] Trying ");
+  Serial.println(profileName);
+
+  BLERemoteService *service = bleClient->getService(serviceUuid);
+
+  if (service == nullptr)
+  {
+    Serial.print("[BLE PROFILE] ");
+    Serial.print(profileName);
+    Serial.println(" service not found");
+    return false;
+  }
+
+  BLERemoteCharacteristic *notifyChar = service->getCharacteristic(notifyUuid);
+
+  if (notifyChar == nullptr)
+  {
+    Serial.print("[BLE PROFILE] ");
+    Serial.print(profileName);
+    Serial.println(" notify/RX characteristic not found");
+    return false;
+  }
+
+  BLERemoteCharacteristic *writeChar = notifyChar;
+
+  if (!sharedCharacteristic)
+  {
+    writeChar = service->getCharacteristic(writeUuid);
+
+    if (writeChar == nullptr)
+    {
+      Serial.print("[BLE PROFILE] ");
+      Serial.print(profileName);
+      Serial.println(" write/TX characteristic not found");
+      return false;
+    }
+  }
+
+  // Require a usable write path. Notifications are checked again during
+  // initializeObdAdapter(), where the callback is registered.
+  if (!writeChar->canWrite())
+  {
+    Serial.print("[BLE PROFILE] ");
+    Serial.print(profileName);
+    Serial.println(" write characteristic cannot write");
+    return false;
+  }
+
+  obdCharacteristic = notifyChar;
+  obdWriteCharacteristic = writeChar;
+  connectedBleProfile = String(profileName);
+
+  Serial.print("[BLE PROFILE] MATCH: ");
+  Serial.println(profileName);
+
+  Serial.print("[BLE PROFILE] Notify capable: ");
+  Serial.println(obdCharacteristic->canNotify() ? "YES" : "NO");
+
+  Serial.print("[BLE PROFILE] Write capable: ");
+  Serial.println(obdWriteCharacteristic->canWrite() ? "YES" : "NO");
+
+  return true;
+}
+
+bool configureObdBleProfile()
+{
+  obdCharacteristic = nullptr;
+  obdWriteCharacteristic = nullptr;
+  connectedBleProfile = "";
+
+  // 1) LELink and many FFE0-style BLE ELM327 adapters.
+  if (tryObdBleProfile(
+        "FFE0/FFE1",
+        BLE_SERVICE_FFE0,
+        BLE_CHAR_FFE1,
+        BLE_CHAR_FFE1,
+        true))
+  {
+    return true;
+  }
+
+  // 2) Common split RX/TX BLE ELM327 layout.
+  if (tryObdBleProfile(
+        "FFF0/FFF1/FFF2",
+        BLE_SERVICE_FFF0,
+        BLE_CHAR_FFF1,
+        BLE_CHAR_FFF2,
+        false))
+  {
+    return true;
+  }
+
+  // 3) 18F0 / 2AF0 / 2AF1 layout used by some BLE OBD adapters.
+  if (tryObdBleProfile(
+        "18F0/2AF0/2AF1",
+        BLE_SERVICE_18F0,
+        BLE_CHAR_2AF0,
+        BLE_CHAR_2AF1,
+        false))
+  {
+    return true;
+  }
+
+  // 4) Nordic UART Service.
+  if (tryObdBleProfile(
+        "NORDIC UART",
+        BLE_SERVICE_NUS,
+        BLE_CHAR_NUS_TX,
+        BLE_CHAR_NUS_RX,
+        false))
+  {
+    return true;
+  }
+
+  Serial.println("[BLE PROFILE] No supported OBD GATT profile found");
+  return false;
+}
+
 bool connectToBleResult(int index, int failReturnState)
 {
   if (index < 0 || index >= bleResultCount) return false;
@@ -3529,6 +3704,8 @@ bool connectToBleResult(int index, int failReturnState)
     bleConnected = false;
     obdReady = false;
     obdCharacteristic = nullptr;
+    obdWriteCharacteristic = nullptr;
+    connectedBleProfile = "";
     bleConnectMessage = "FAILED";
     bleStatusText = "FAILED";
     redrawUI();
@@ -3546,39 +3723,24 @@ bool connectToBleResult(int index, int failReturnState)
   connectedBleName = name;
   connectedBleAddress = address;
 
-  BLERemoteService *remoteService = bleClient->getService(OBD_SERVICE_UUID);
-  if (remoteService == nullptr)
+  if (!configureObdBleProfile())
   {
-    Serial.println("OBD service not found");
+    Serial.println("No supported BLE OBD profile found");
     bleConnected = false;
     obdReady = false;
     obdCharacteristic = nullptr;
+    obdWriteCharacteristic = nullptr;
+    connectedBleProfile = "";
     bleConnectMessage = "FAILED";
-    bleStatusText = "NO OBD SERVICE";
+    bleStatusText = "UNSUPPORTED BLE";
     redrawUI();
     forceLvglRefresh();
     delay(1200);
-    if (bleClient != nullptr && bleClient->isConnected()) bleClient->disconnect();
 
-    bleMenuState = failReturnState;
-    bleStatusText = (failReturnState == BLE_MENU_SELECT) ? "SELECT DEVICE" : "FAILED";
-    redrawUI();
-    return false;
-  }
-
-  obdCharacteristic = remoteService->getCharacteristic(OBD_CHAR_UUID);
-  if (obdCharacteristic == nullptr)
-  {
-    Serial.println("OBD characteristic not found");
-    bleConnected = false;
-    obdReady = false;
-    obdCharacteristic = nullptr;
-    bleConnectMessage = "FAILED";
-    bleStatusText = "NO OBD CHAR";
-    redrawUI();
-    forceLvglRefresh();
-    delay(1200);
-    if (bleClient != nullptr && bleClient->isConnected()) bleClient->disconnect();
+    if (bleClient != nullptr && bleClient->isConnected())
+    {
+      bleClient->disconnect();
+    }
 
     bleMenuState = failReturnState;
     bleStatusText = (failReturnState == BLE_MENU_SELECT) ? "SELECT DEVICE" : "FAILED";
@@ -3601,7 +3763,8 @@ bool connectToBleResult(int index, int failReturnState)
   prefs.putString("bleAddr", connectedBleAddress);
   prefs.end();
 
-  Serial.println("OBD characteristic ready");
+  Serial.print("OBD characteristic ready using profile ");
+  Serial.println(connectedBleProfile);
   redrawUI();
   forceLvglRefresh();
   delay(700);
@@ -3686,6 +3849,8 @@ bool connectToSavedBleQuiet()
     bleConnected = false;
     obdReady = false;
     obdCharacteristic = nullptr;
+    obdWriteCharacteristic = nullptr;
+    connectedBleProfile = "";
     obdNotifyReady = false;
     obdInitDone = false;
 
@@ -3699,33 +3864,20 @@ bool connectToSavedBleQuiet()
 
   Serial.println("Quiet auto reconnect BLE connected");
 
-  BLERemoteService *remoteService = bleClient->getService(OBD_SERVICE_UUID);
-  if (remoteService == nullptr)
+  if (!configureObdBleProfile())
   {
-    Serial.println("Quiet auto reconnect: OBD service not found");
-    if (bleClient != nullptr && bleClient->isConnected()) bleClient->disconnect();
+    Serial.println("Quiet auto reconnect: no supported BLE OBD profile found");
+
+    if (bleClient != nullptr && bleClient->isConnected())
+    {
+      bleClient->disconnect();
+    }
 
     bleConnected = false;
     obdReady = false;
     obdCharacteristic = nullptr;
-    obdNotifyReady = false;
-    obdInitDone = false;
-    connectedBleName = savedName;
-    connectedBleAddress = savedAddress;
-    bleStatusText = "DISCONNECTED";
-
-    return false;
-  }
-
-  obdCharacteristic = remoteService->getCharacteristic(OBD_CHAR_UUID);
-  if (obdCharacteristic == nullptr)
-  {
-    Serial.println("Quiet auto reconnect: OBD characteristic not found");
-    if (bleClient != nullptr && bleClient->isConnected()) bleClient->disconnect();
-
-    bleConnected = false;
-    obdReady = false;
-    obdCharacteristic = nullptr;
+    obdWriteCharacteristic = nullptr;
+    connectedBleProfile = "";
     obdNotifyReady = false;
     obdInitDone = false;
     connectedBleName = savedName;
@@ -3747,7 +3899,8 @@ bool connectToSavedBleQuiet()
 
   bleStatusText = "CONNECTED";
 
-  Serial.println("Quiet auto reconnect complete");
+  Serial.print("Quiet auto reconnect complete using profile ");
+  Serial.println(connectedBleProfile);
 
   if (contentLayer != nullptr &&
       (currentScreen == SCREEN_BATTERY ||
@@ -3849,7 +4002,9 @@ void clearObdRxBuffer()
 
 bool sendObdCommandRaw(const String &command)
 {
-  if (!bleConnected || !obdReady || obdCharacteristic == nullptr)
+  if (!bleConnected || !obdReady ||
+      obdCharacteristic == nullptr ||
+      obdWriteCharacteristic == nullptr)
   {
     return false;
   }
@@ -3860,6 +4015,8 @@ bool sendObdCommandRaw(const String &command)
     obdReady = false;
     obdInitDone = false;
     obdCharacteristic = nullptr;
+    obdWriteCharacteristic = nullptr;
+    connectedBleProfile = "";
     clearLiveData();
     return false;
   }
@@ -3871,7 +4028,7 @@ bool sendObdCommandRaw(const String &command)
     out += "\r";
   }
 
-  obdCharacteristic->writeValue((uint8_t *)out.c_str(), out.length(), false);
+  obdWriteCharacteristic->writeValue((uint8_t *)out.c_str(), out.length(), false);
   return true;
 }
 
@@ -3924,7 +4081,9 @@ String sendObdCommand(const String &command, unsigned long timeoutMs)
 
 bool initializeObdAdapter()
 {
-  if (!bleConnected || obdCharacteristic == nullptr)
+  if (!bleConnected ||
+      obdCharacteristic == nullptr ||
+      obdWriteCharacteristic == nullptr)
   {
     return false;
   }
@@ -3942,6 +4101,9 @@ bool initializeObdAdapter()
   {
     Serial.println("OBD characteristic does not support notify");
   }
+
+  Serial.print("OBD BLE profile: ");
+  Serial.println(connectedBleProfile);
 
   delay(100);
 
@@ -5706,7 +5868,6 @@ void handleSwipe(int dx, int dy, unsigned long duration)
         currentScreen == SCREEN_AIRFLOW ||
         currentScreen == SCREEN_MPG ||
         currentScreen == SCREEN_CHRONO ||
-        currentScreen == SCREEN_TPMS ||
         currentScreen == SCREEN_TPMS)
     {
       if (dx < 0)
@@ -6231,6 +6392,7 @@ void setup()
   Serial.println("Hold +/- = 250 RPM repeat");
   Serial.println("BLE menu: SCAN selects device, RECONNECT uses saved device");
   Serial.println("Live OBD: ATRV battery, 010C RPM, 010D speed");
+  Serial.println("BLE profiles: FFE0, FFF0, 18F0, Nordic UART auto-detect");
   Serial.println("Boot reconnect: only if saved BLE device exists");
   Serial.println("Chronograph: PWR = start/stop, BOOT = reset, swipe up/down = ring colors");
 }
@@ -6246,8 +6408,11 @@ void loop()
   handleChronographButtons();
   updateChronograph();
   handleAutoReconnect();
-  pollObdLiveData();
+
+  // TPMS debug manages its own CAN header.
+  // Run it before normal polling so 7DF is restored immediately when leaving.
   pollTpmsDebug();
+  pollObdLiveData();
 
   lv_tick_inc(5);
   lv_timer_handler();
