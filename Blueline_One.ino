@@ -18,7 +18,7 @@
 #define BLUELINE_HAS_XPOWERS 1
 
 // =====================================================
-// BlueLine One LVGL Clean v142 BLE Multi-Profile Compatibility
+// BlueLine One LVGL Clean v143 BLE Scan Positions Match Main
 // =====================================================
 
 
@@ -317,6 +317,7 @@ BLEUUID BLE_CHAR_NUS_RX("6e400002-b5a3-f393-e0a9-e50e24dcca9"); // app writes to
 BLEUUID BLE_CHAR_NUS_TX("6e400003-b5a3-f393-e0a9-e50e24dcca9"); // adapter notifies app
 
 String connectedBleProfile = "";
+bool obdWriteWithResponse = false;
 
 #define BLE_MAX_RESULTS 8
 
@@ -577,6 +578,8 @@ bool tryObdBleProfile(
   BLEUUID writeUuid,
   bool sharedCharacteristic
 );
+bool verifyCurrentObdBleProfile();
+bool waitForObdTestResponse(unsigned long timeoutMs);
 void handleAutoReconnect();
 void disconnectBle();
 String shortenBleName(String name, int maxLen);
@@ -3533,6 +3536,118 @@ void disconnectBle()
   clearLiveData();
 }
 
+bool waitForObdTestResponse(unsigned long timeoutMs)
+{
+  unsigned long startTime = millis();
+
+  while (millis() - startTime < timeoutMs)
+  {
+    lv_tick_inc(5);
+    lv_timer_handler();
+    delay(5);
+
+    if (obdRxBuffer.indexOf(">") >= 0)
+    {
+      break;
+    }
+  }
+
+  String response = obdRxBuffer;
+  response.trim();
+
+  if (response.length() == 0)
+  {
+    return false;
+  }
+
+  String upper = response;
+  upper.toUpperCase();
+
+  // Accept any meaningful ELM-style response. ATI may return an adapter
+  // identity such as ELM327, STN, OBD, BROM, etc.
+  if (upper.indexOf("ELM") >= 0 ||
+      upper.indexOf("STN") >= 0 ||
+      upper.indexOf("OBD") >= 0 ||
+      upper.indexOf("BROM") >= 0 ||
+      upper.indexOf("OK") >= 0 ||
+      upper.indexOf(">") >= 0)
+  {
+    return true;
+  }
+
+  // Some adapters return a plain identity string without those keywords.
+  // Anything longer than a simple command echo is useful enough to continue.
+  upper.replace("ATI", "");
+  upper.replace("\r", "");
+  upper.replace("\n", "");
+  upper.replace(">", "");
+  upper.trim();
+
+  return upper.length() >= 2;
+}
+
+bool verifyCurrentObdBleProfile()
+{
+  if (obdCharacteristic == nullptr || obdWriteCharacteristic == nullptr)
+  {
+    return false;
+  }
+
+  if (!obdCharacteristic->canNotify())
+  {
+    Serial.println("[BLE PROFILE] RX characteristic cannot notify");
+    return false;
+  }
+
+  obdCharacteristic->registerForNotify(onObdNotify);
+  delay(80);
+
+  // First try the normal Write Without Response behavior.
+  obdWriteWithResponse = false;
+  clearObdRxBuffer();
+
+  String command = "ATI\r";
+
+  Serial.println("[BLE PROFILE] Testing ATI with Write Without Response");
+  obdWriteCharacteristic->writeValue(
+    (uint8_t *)command.c_str(),
+    command.length(),
+    false
+  );
+
+  if (waitForObdTestResponse(700))
+  {
+    Serial.print("[BLE PROFILE] ATI response: ");
+    Serial.println(obdRxBuffer);
+    Serial.println("[BLE PROFILE] Communication verified with Write Without Response");
+    return true;
+  }
+
+  Serial.println("[BLE PROFILE] No ATI response; trying Write With Response");
+
+  // Then try Write With Response. Some generic BLE adapters require it.
+  obdWriteWithResponse = true;
+  clearObdRxBuffer();
+
+  obdWriteCharacteristic->writeValue(
+    (uint8_t *)command.c_str(),
+    command.length(),
+    true
+  );
+
+  if (waitForObdTestResponse(900))
+  {
+    Serial.print("[BLE PROFILE] ATI response: ");
+    Serial.println(obdRxBuffer);
+    Serial.println("[BLE PROFILE] Communication verified with Write With Response");
+    return true;
+  }
+
+  Serial.println("[BLE PROFILE] ATI failed with both write modes");
+  clearObdRxBuffer();
+  return false;
+}
+
 bool tryObdBleProfile(
   const char *profileName,
   BLEUUID serviceUuid,
@@ -3546,6 +3661,7 @@ bool tryObdBleProfile(
     return false;
   }
 
+  Serial.println();
   Serial.print("[BLE PROFILE] Trying ");
   Serial.println(profileName);
 
@@ -3584,8 +3700,6 @@ bool tryObdBleProfile(
     }
   }
 
-  // Require a usable write path. Notifications are checked again during
-  // initializeObdAdapter(), where the callback is registered.
   if (!writeChar->canWrite())
   {
     Serial.print("[BLE PROFILE] ");
@@ -3598,14 +3712,27 @@ bool tryObdBleProfile(
   obdWriteCharacteristic = writeChar;
   connectedBleProfile = String(profileName);
 
-  Serial.print("[BLE PROFILE] MATCH: ");
+  Serial.print("[BLE PROFILE] GATT layout found: ");
   Serial.println(profileName);
 
-  Serial.print("[BLE PROFILE] Notify capable: ");
-  Serial.println(obdCharacteristic->canNotify() ? "YES" : "NO");
+  // A structural GATT match is not enough. Prove the adapter actually
+  // answers an ELM command before accepting this profile.
+  if (!verifyCurrentObdBleProfile())
+  {
+    Serial.print("[BLE PROFILE] Rejecting ");
+    Serial.print(profileName);
+    Serial.println(" because ATI did not produce usable data");
 
-  Serial.print("[BLE PROFILE] Write capable: ");
-  Serial.println(obdWriteCharacteristic->canWrite() ? "YES" : "NO");
+    obdCharacteristic = nullptr;
+    obdWriteCharacteristic = nullptr;
+    connectedBleProfile = "";
+    obdWriteWithResponse = false;
+    clearObdRxBuffer();
+    return false;
+  }
+
+  Serial.print("[BLE PROFILE] VERIFIED MATCH: ");
+  Serial.println(profileName);
 
   return true;
 }
@@ -3615,8 +3742,12 @@ bool configureObdBleProfile()
   obdCharacteristic = nullptr;
   obdWriteCharacteristic = nullptr;
   connectedBleProfile = "";
+  obdWriteWithResponse = false;
 
-  // 1) LELink and many FFE0-style BLE ELM327 adapters.
+  Serial.println();
+  Serial.println("[BLE PROFILE] Starting full BLE OBD profile search");
+
+  // Try every supported layout until one produces a real ATI response.
   if (tryObdBleProfile(
         "FFE0/FFE1",
         BLE_SERVICE_FFE0,
@@ -3627,7 +3758,6 @@ bool configureObdBleProfile()
     return true;
   }
 
-  // 2) Common split RX/TX BLE ELM327 layout.
   if (tryObdBleProfile(
         "FFF0/FFF1/FFF2",
         BLE_SERVICE_FFF0,
@@ -3638,7 +3768,6 @@ bool configureObdBleProfile()
     return true;
   }
 
-  // 3) 18F0 / 2AF0 / 2AF1 layout used by some BLE OBD adapters.
   if (tryObdBleProfile(
         "18F0/2AF0/2AF1",
         BLE_SERVICE_18F0,
@@ -3649,7 +3778,6 @@ bool configureObdBleProfile()
     return true;
   }
 
-  // 4) Nordic UART Service.
   if (tryObdBleProfile(
         "NORDIC UART",
         BLE_SERVICE_NUS,
@@ -3660,7 +3788,7 @@ bool configureObdBleProfile()
     return true;
   }
 
-  Serial.println("[BLE PROFILE] No supported OBD GATT profile found");
+  Serial.println("[BLE PROFILE] All supported profiles were tried; none returned usable OBD data");
   return false;
 }
 
@@ -3752,7 +3880,29 @@ bool connectToBleResult(int index, int failReturnState)
 
   if (!initializeObdAdapter())
   {
-    Serial.println("OBD adapter init failed or incomplete");
+    Serial.println("OBD adapter init failed after BLE profile verification");
+    bleConnectMessage = "FAILED";
+    bleStatusText = "OBD INIT FAILED";
+    redrawUI();
+    forceLvglRefresh();
+    delay(1200);
+
+    if (bleClient != nullptr && bleClient->isConnected())
+    {
+      bleClient->disconnect();
+    }
+
+    bleConnected = false;
+    obdReady = false;
+    obdInitDone = false;
+    obdCharacteristic = nullptr;
+    obdWriteCharacteristic = nullptr;
+    connectedBleProfile = "";
+    obdWriteWithResponse = false;
+
+    bleMenuState = failReturnState;
+    redrawUI();
+    return false;
   }
 
   bleConnectMessage = "CONNECTED";
@@ -3894,7 +4044,22 @@ bool connectToSavedBleQuiet()
 
   if (!initializeObdAdapter())
   {
-    Serial.println("Quiet auto reconnect: OBD init failed or incomplete");
+    Serial.println("Quiet auto reconnect: OBD init failed");
+
+    if (bleClient != nullptr && bleClient->isConnected())
+    {
+      bleClient->disconnect();
+    }
+
+    bleConnected = false;
+    obdReady = false;
+    obdInitDone = false;
+    obdCharacteristic = nullptr;
+    obdWriteCharacteristic = nullptr;
+    connectedBleProfile = "";
+    obdWriteWithResponse = false;
+    bleStatusText = "DISCONNECTED";
+    return false;
   }
 
   bleStatusText = "CONNECTED";
@@ -4017,6 +4182,7 @@ bool sendObdCommandRaw(const String &command)
     obdCharacteristic = nullptr;
     obdWriteCharacteristic = nullptr;
     connectedBleProfile = "";
+    obdWriteWithResponse = false;
     clearLiveData();
     return false;
   }
@@ -4028,7 +4194,11 @@ bool sendObdCommandRaw(const String &command)
     out += "\r";
   }
 
-  obdWriteCharacteristic->writeValue((uint8_t *)out.c_str(), out.length(), false);
+  obdWriteCharacteristic->writeValue(
+    (uint8_t *)out.c_str(),
+    out.length(),
+    obdWriteWithResponse
+  );
   return true;
 }
 
@@ -4093,6 +4263,7 @@ bool initializeObdAdapter()
 
   if (obdCharacteristic->canNotify())
   {
+    // Safe to register again after profile verification.
     obdCharacteristic->registerForNotify(onObdNotify);
     obdNotifyReady = true;
     Serial.println("OBD notify enabled");
@@ -4100,23 +4271,52 @@ bool initializeObdAdapter()
   else
   {
     Serial.println("OBD characteristic does not support notify");
+    return false;
   }
 
   Serial.print("OBD BLE profile: ");
   Serial.println(connectedBleProfile);
+  Serial.print("OBD write mode: ");
+  Serial.println(obdWriteWithResponse ? "WITH RESPONSE" : "WITHOUT RESPONSE");
 
   delay(100);
 
-  // Basic ELM327 setup. Shorter timeouts make startup/auto reconnect faster.
-  sendObdCommand("ATZ", 600);
-  delay(100);
-  sendObdCommand("ATE0", 220);   // echo off
-  sendObdCommand("ATL0", 220);   // linefeeds off
-  sendObdCommand("ATS0", 220);   // spaces off
-  sendObdCommand("ATH0", 220);   // headers off
-  sendObdCommand("ATAT1", 220);  // adaptive timing on
-  sendObdCommand("ATST0A", 220); // shorter ELM timeout
-  sendObdCommand("ATSP0", 350);  // automatic protocol
+  // Verify the chosen profile again before full ELM initialization.
+  String atiResponse = sendObdCommand("ATI", 700);
+
+  if (atiResponse.length() == 0)
+  {
+    Serial.println("OBD ATI verification failed");
+    return false;
+  }
+
+  Serial.print("OBD adapter identity: ");
+  Serial.println(atiResponse);
+
+  sendObdCommand("ATZ", 700);
+  delay(120);
+  sendObdCommand("ATE0", 300);   // echo off
+  sendObdCommand("ATL0", 300);   // linefeeds off
+  sendObdCommand("ATS0", 300);   // spaces off
+  sendObdCommand("ATH0", 300);   // headers off
+  sendObdCommand("ATAT1", 300);  // adaptive timing on
+  sendObdCommand("ATST0A", 300); // shorter ELM timeout
+  sendObdCommand("ATSP0", 450);  // automatic protocol
+
+  // Final vehicle-data sanity check. A valid 0100 reply normally begins 4100.
+  String supportedPidResponse = sendObdCommand("0100", 900);
+
+  if (supportedPidResponse.length() == 0)
+  {
+    Serial.println("OBD initialization completed, but vehicle PID 0100 returned no data");
+    // Keep the connection active because some ECUs/adapters may need a little
+    // more time after protocol selection. Live polling can still recover.
+  }
+  else
+  {
+    Serial.print("OBD 0100 verification: ");
+    Serial.println(supportedPidResponse);
+  }
 
   obdInitDone = true;
   lastObdPollTime = 0;
@@ -6392,7 +6592,7 @@ void setup()
   Serial.println("Hold +/- = 250 RPM repeat");
   Serial.println("BLE menu: SCAN selects device, RECONNECT uses saved device");
   Serial.println("Live OBD: ATRV battery, 010C RPM, 010D speed");
-  Serial.println("BLE profiles: FFE0, FFF0, 18F0, Nordic UART auto-detect");
+  Serial.println("BLE profiles: FFE0, FFF0, 18F0, Nordic UART - try all + ATI verification");
   Serial.println("Boot reconnect: only if saved BLE device exists");
   Serial.println("Chronograph: PWR = start/stop, BOOT = reset, swipe up/down = ring colors");
 }
