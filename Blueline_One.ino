@@ -18,7 +18,7 @@
 #define BLUELINE_HAS_XPOWERS 1
 
 // =====================================================
-// BlueLine One LVGL Clean v143 BLE Scan Positions Match Main
+// BlueLine One LVGL Clean v148 BLE Scan Positions Match Main
 // =====================================================
 
 
@@ -62,6 +62,9 @@ Arduino_CO5300 *gfx = new Arduino_CO5300(
 
 static lv_display_t *display;
 static lv_color_t draw_buf[LCD_WIDTH * 20];
+
+// Inverted mode rotates LVGL's active partial flush buffer in place.
+// This avoids temporary-buffer lifetime / QSPI transfer artifacts.
 
 lv_obj_t *screenRoot = nullptr;
 lv_obj_t *ringLayer = nullptr;
@@ -230,17 +233,31 @@ bool hasLiveTpms[4] = {false, false, false, false};
 int tpmsUnitMode = TPMS_UNIT_PSI;
 
 // =====================================================
-// TPMS OBD Debug
+// ND2 TPMS Live Data
 // =====================================================
 //
-// v120 reset: All-In-One gauge removed for now while we plan the layout/polling strategy.
-// Debug-only build: when the TPMS screen is open, Serial Monitor will print
-// the raw Mazda extended PID responses so we can confirm whether the adapter
-// and car expose tire pressures.
+// Mazda TPMS module request header: 0x720
+// Positive replies are returned by module 0x728.
+//
+// UDS ReadDataByIdentifier requests:
+//   FL = 22 2A 05
+//   FR = 22 2A 07
+//   RL = 22 2A 06
+//   RR = 22 2A 08
+//
+// Verified ND2 pressure conversion used by MiataDigitalGauge:
+//   pressure_kPa = rawPressureByte * 1.373
+//   pressure_PSI = pressure_kPa / 6.89476
+//
+// The normal response contains two data bytes after the DID.
+// The second data byte is the pressure byte; shorter responses
+// fall back to the first data byte.
 bool tpmsDebugHeaderSet = false;
 int tpmsDebugStep = 0;
 unsigned long lastTpmsDebugPollTime = 0;
-const unsigned long TPMS_DEBUG_POLL_INTERVAL = 1500;
+const unsigned long TPMS_DEBUG_POLL_INTERVAL = 750;
+unsigned long lastTpmsUpdateMs[4] = {0, 0, 0, 0};
+const unsigned long TPMS_STALE_TIME = 10000;
 
 
 // =====================================================
@@ -447,6 +464,19 @@ int intakeAirUnitMode = TEMP_UNIT_F;
 
 int brightnessMode = BRIGHTNESS_BRIGHT;
 
+// =====================================================
+// Display Rotation
+// =====================================================
+//
+// Hold PWR + BOOT together. The AXP2101 PWR long-press IRQ fires after
+// the hardware long-press interval while BOOT is still held.
+// 0 = normal, 2 = true 180-degree rotation for upside-down mounting.
+#define DISPLAY_ROTATION_NORMAL   0
+#define DISPLAY_ROTATION_INVERTED 2
+
+int displayRotationMode = DISPLAY_ROTATION_NORMAL;
+bool rotationComboLatched = false;
+
 const unsigned long DOUBLE_TAP_TIME = 400;
 const int DOUBLE_TAP_DISTANCE = 90;
 
@@ -514,6 +544,9 @@ void handleRepeatButtonHold();
 void adjustSelectedShiftRpm(int amount);
 void setupChronographButtons();
 void handleChronographButtons();
+void toggleDisplayRotation();
+void applyDisplayRotation();
+void saveDisplayRotationSettings();
 void toggleChronograph();
 void resetChronograph();
 void updateChronograph();
@@ -600,9 +633,100 @@ bool initializeObdAdapter();
 String getCurrentGaugeObdCommand();
 unsigned long getCurrentGaugePollInterval(const String &command);
 unsigned long getCurrentGaugeObdTimeout(const String &command);
+int hexByteToInt(const String &token);
+
+bool parseTpmsResponse(int wheelIndex, const String &response)
+{
+  if (wheelIndex < 0 || wheelIndex > 3)
+  {
+    return false;
+  }
+
+  String clean = response;
+  clean.toUpperCase();
+  clean.replace("\r", "");
+  clean.replace("\n", "");
+  clean.replace(">", "");
+  clean.replace(" ", "");
+
+  const char *didPrefixes[] = {
+    "622A05", // FL
+    "622A07", // FR
+    "622A06", // RL
+    "622A08"  // RR
+  };
+
+  String prefix = didPrefixes[wheelIndex];
+  int idx = clean.indexOf(prefix);
+
+  if (idx < 0)
+  {
+    Serial.println("[TPMS] Positive 62 2A xx response not found");
+    return false;
+  }
+
+  int dataStart = idx + prefix.length();
+
+  // Normal response: two data bytes after the DID. Pressure is the second.
+  // Shorter reply: fall back to the first data byte.
+  String rawText = "";
+
+  if (clean.length() >= dataStart + 4)
+  {
+    rawText = clean.substring(dataStart + 2, dataStart + 4);
+  }
+  else if (clean.length() >= dataStart + 2)
+  {
+    rawText = clean.substring(dataStart, dataStart + 2);
+  }
+  else
+  {
+    Serial.println("[TPMS] Response contained no pressure data byte");
+    return false;
+  }
+
+  int raw = hexByteToInt(rawText);
+
+  if (raw < 0 || raw > 255)
+  {
+    return false;
+  }
+
+  float kpa = raw * 1.373f;
+  float psi = kpa / 6.89476f;
+
+  // Reject obviously invalid values while allowing normal automotive ranges.
+  if (psi < 5.0f || psi > 80.0f)
+  {
+    Serial.print("[TPMS] Raw pressure outside expected range: ");
+    Serial.print(raw);
+    Serial.print(" -> ");
+    Serial.print(psi, 1);
+    Serial.println(" PSI");
+    return false;
+  }
+
+  liveTpmsPsi[wheelIndex] = psi;
+  hasLiveTpms[wheelIndex] = true;
+  lastTpmsUpdateMs[wheelIndex] = millis();
+
+  Serial.print("[TPMS] ");
+  Serial.print(wheelIndex == 0 ? "FL" :
+               wheelIndex == 1 ? "FR" :
+               wheelIndex == 2 ? "RL" : "RR");
+  Serial.print(" raw=");
+  Serial.print(raw);
+  Serial.print(" psi=");
+  Serial.print(psi, 1);
+  Serial.print(" kPa=");
+  Serial.println(kpa, 0);
+
+  return true;
+}
+
 void pollTpmsDebug()
 {
-  if (!bleConnected || !obdReady || obdCharacteristic == nullptr)
+  if (!bleConnected || !obdReady || !obdInitDone || obdCharacteristic == nullptr)
   {
     return;
   }
@@ -611,7 +735,7 @@ void pollTpmsDebug()
   {
     if (tpmsDebugHeaderSet)
     {
-      Serial.println("[TPMS DEBUG] Leaving TPMS screen, restoring functional OBD header AT SH 7DF");
+      Serial.println("[TPMS] Leaving TPMS screen, restoring OBD header AT SH 7DF");
       sendObdCommand("AT SH 7DF", 350);
     }
 
@@ -621,6 +745,23 @@ void pollTpmsDebug()
   }
 
   unsigned long now = millis();
+
+  // Mark readings stale if a wheel has not answered recently.
+  for (int i = 0; i < 4; i++)
+  {
+    if (hasLiveTpms[i] &&
+        lastTpmsUpdateMs[i] > 0 &&
+        now - lastTpmsUpdateMs[i] > TPMS_STALE_TIME)
+    {
+      hasLiveTpms[i] = false;
+    }
+  }
+
+  if (touchActive || pendingTouchRelease ||
+      (now - lastUserTouchActivityTime < OBD_TOUCH_PAUSE_TIME))
+  {
+    return;
+  }
 
   if (now - lastTpmsDebugPollTime < TPMS_DEBUG_POLL_INTERVAL)
   {
@@ -632,9 +773,9 @@ void pollTpmsDebug()
   if (!tpmsDebugHeaderSet)
   {
     Serial.println();
-    Serial.println("[TPMS DEBUG] Setting Mazda TPMS header: AT SH 720");
+    Serial.println("[TPMS] Setting Mazda TPMS request header: AT SH 720");
     String headerResponse = sendObdCommand("AT SH 720", 700);
-    Serial.print("[TPMS DEBUG] AT SH 720 response: ");
+    Serial.print("[TPMS] Header response: ");
     Serial.println(headerResponse);
 
     tpmsDebugHeaderSet = true;
@@ -645,10 +786,11 @@ void pollTpmsDebug()
   const char *labels[] = {"FL", "FR", "RL", "RR"};
   const char *commands[] = {"222A05", "222A07", "222A06", "222A08"};
 
-  const char *label = labels[tpmsDebugStep];
-  const char *command = commands[tpmsDebugStep];
+  int wheel = tpmsDebugStep;
+  const char *label = labels[wheel];
+  const char *command = commands[wheel];
 
-  Serial.print("[TPMS DEBUG] ");
+  Serial.print("[TPMS] ");
   Serial.print(label);
   Serial.print(" request ");
   Serial.print(command);
@@ -657,13 +799,22 @@ void pollTpmsDebug()
   String response = sendObdCommand(String(command), 900);
   Serial.println(response);
 
-  tpmsDebugStep++;
+  bool parsed = parseTpmsResponse(wheel, response);
 
+  if (!parsed &&
+      lastTpmsUpdateMs[wheel] > 0 &&
+      now - lastTpmsUpdateMs[wheel] > TPMS_STALE_TIME)
+  {
+    hasLiveTpms[wheel] = false;
+  }
+
+  tpmsDebugStep++;
   if (tpmsDebugStep >= 4)
   {
     tpmsDebugStep = 0;
-    Serial.println("[TPMS DEBUG] Cycle complete. Looking for responses like: 62 2A 05 ...");
   }
+
+  redrawUI();
 }
 
 void pollObdLiveData();
@@ -677,6 +828,7 @@ void parseThrottlePosition(const String &response);
 void parseIntakeAirTemp(const String &response);
 void parseMafAirflow(const String &response);
 void pollTpmsDebug();
+bool parseTpmsResponse(int wheelIndex, const String &response);
 int hexByteToInt(const String &token);
 
 lv_obj_t *createButton(
@@ -744,14 +896,52 @@ void my_disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
   int32_t w = lv_area_get_width(area);
   int32_t h = lv_area_get_height(area);
+  uint16_t *src = (uint16_t *)px_map;
 
-  gfx->draw16bitRGBBitmap(
-    area->x1,
-    area->y1,
-    (uint16_t *)px_map,
-    w,
-    h
-  );
+  if (displayRotationMode == DISPLAY_ROTATION_INVERTED)
+  {
+    // Stable true 180-degree rotation.
+    //
+    // Reverse the active LVGL flush buffer IN PLACE. Because this is the
+    // same buffer LVGL owns for the duration of the flush, the pixel data
+    // remains valid until lv_display_flush_ready() is called.
+    //
+    // Reversing all pixels performs both axes at once:
+    //   [top-left ... bottom-right]
+    // becomes
+    //   [bottom-right ... top-left]
+    //
+    // Then place the rotated rectangle at its 180-degree destination.
+    int32_t pixelCount = w * h;
+
+    for (int32_t i = 0, j = pixelCount - 1; i < j; i++, j--)
+    {
+      uint16_t temp = src[i];
+      src[i] = src[j];
+      src[j] = temp;
+    }
+
+    int32_t dstX = (LCD_WIDTH - 1) - area->x2;
+    int32_t dstY = (LCD_HEIGHT - 1) - area->y2;
+
+    gfx->draw16bitRGBBitmap(
+      dstX,
+      dstY,
+      src,
+      w,
+      h
+    );
+  }
+  else
+  {
+    gfx->draw16bitRGBBitmap(
+      area->x1,
+      area->y1,
+      src,
+      w,
+      h
+    );
+  }
 
   lv_display_flush_ready(disp);
 }
@@ -2726,8 +2916,11 @@ void setupChronographButtons()
   {
     chronoPower.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
     chronoPower.clearIrqStatus();
-    chronoPower.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
-    Serial.println("Chronograph PWR button enabled through AXP2101 PMU");
+    chronoPower.enableIRQ(
+      XPOWERS_AXP2101_PKEY_SHORT_IRQ |
+      XPOWERS_AXP2101_PKEY_LONG_IRQ
+    );
+    Serial.println("PWR button enabled through AXP2101 PMU (short + long press)");
   }
   else
   {
@@ -2740,41 +2933,84 @@ void setupChronographButtons()
 
 void handleChronographButtons()
 {
-  if (currentScreen != SCREEN_CHRONO)
-  {
-    return;
-  }
-
   unsigned long now = millis();
 
-  if (now - lastChronoButtonTime < CHRONO_BUTTON_DEBOUNCE)
+  bool bootPressed = false;
+
+  if (CHRONO_BOOT_BUTTON_PIN >= 0)
   {
-    return;
+    bootPressed = digitalRead(CHRONO_BOOT_BUTTON_PIN) == LOW;
   }
 
 #if BLUELINE_HAS_XPOWERS
-  // PWR button: Start / Stop through AXP2101 PMU short-press IRQ.
   if (chronoPowerReady)
   {
     chronoPower.getIrqStatus();
 
-    if (chronoPower.isPekeyShortPressIrq())
+    // Global display rotation shortcut:
+    // Hold BOOT, then continue holding PWR until the AXP2101 reports
+    // a long PWR press. This works from any BlueLine One screen.
+    if (chronoPower.isPekeyLongPressIrq())
     {
-      lastChronoButtonTime = now;
-      toggleChronograph();
+      if (bootPressed && !rotationComboLatched)
+      {
+        rotationComboLatched = true;
+        lastChronoButtonTime = now;
+        Serial.println("PWR + BOOT long-hold detected: toggling display rotation");
+        toggleDisplayRotation();
+      }
+
       chronoPower.clearIrqStatus();
       return;
     }
 
-    chronoPower.clearIrqStatus();
+    // A normal PWR short press remains a chronograph Start/Stop action,
+    // but only while the Chronograph screen is active.
+    if (chronoPower.isPekeyShortPressIrq())
+    {
+      if (currentScreen == SCREEN_CHRONO &&
+          !bootPressed &&
+          now - lastChronoButtonTime >= CHRONO_BUTTON_DEBOUNCE)
+      {
+        lastChronoButtonTime = now;
+        toggleChronograph();
+      }
+
+      chronoPower.clearIrqStatus();
+    }
+    else
+    {
+      chronoPower.clearIrqStatus();
+    }
   }
 #endif
+
+  // Re-arm the combo only after BOOT has been released.
+  if (!bootPressed)
+  {
+    rotationComboLatched = false;
+  }
+
+  if (currentScreen != SCREEN_CHRONO)
+  {
+    chronoBootButtonLast = !bootPressed;
+    return;
+  }
+
+  if (now - lastChronoButtonTime < CHRONO_BUTTON_DEBOUNCE)
+  {
+    chronoBootButtonLast = !bootPressed;
+    return;
+  }
 
   // Fallback direct GPIO PWR button path, only used if a readable GPIO is mapped.
   if (CHRONO_POWER_BUTTON_PIN >= 0)
   {
     bool powerState = digitalRead(CHRONO_POWER_BUTTON_PIN);
-    if (chronoPowerButtonLast == true && powerState == false)
+
+    if (chronoPowerButtonLast == true &&
+        powerState == false &&
+        !bootPressed)
     {
       lastChronoButtonTime = now;
       chronoPowerButtonLast = powerState;
@@ -2785,10 +3021,12 @@ void handleChronographButtons()
     chronoPowerButtonLast = powerState;
   }
 
-  // BOOT button: Reset chronograph.
+  // BOOT button: reset chronograph on a normal single press.
+  // If PWR+BOOT is being used for rotation, the long-PWR path above wins.
   if (CHRONO_BOOT_BUTTON_PIN >= 0)
   {
-    bool bootState = digitalRead(CHRONO_BOOT_BUTTON_PIN);
+    bool bootState = !bootPressed;
+
     if (chronoBootButtonLast == true && bootState == false)
     {
       lastChronoButtonTime = now;
@@ -3193,6 +3431,12 @@ void clearLiveData()
   liveMafGps = 0.0;
   hasLiveMaf = false;
 
+  for (int i = 0; i < 4; i++)
+  {
+    liveTpmsPsi[i] = 0.0;
+    hasLiveTpms[i] = false;
+    lastTpmsUpdateMs[i] = 0;
+  }
 }
 
 // =====================================================
@@ -3224,6 +3468,40 @@ void saveBrightnessSettings()
   prefs.begin("blueline", false);
   prefs.putInt("brightness", brightnessMode);
   prefs.end();
+}
+
+void saveDisplayRotationSettings()
+{
+  prefs.begin("blueline", false);
+  prefs.putInt("displayRot", displayRotationMode);
+  prefs.end();
+}
+
+void applyDisplayRotation()
+{
+  // Keep the CO5300 controller in its known-good native orientation.
+  // Inverted mode is handled in my_disp_flush() so the image receives a
+  // guaranteed true 180-degree rotation rather than a panel-specific mirror.
+  gfx->setRotation(0);
+}
+
+void toggleDisplayRotation()
+{
+  displayRotationMode =
+    displayRotationMode == DISPLAY_ROTATION_NORMAL
+      ? DISPLAY_ROTATION_INVERTED
+      : DISPLAY_ROTATION_NORMAL;
+
+  saveDisplayRotationSettings();
+  applyDisplayRotation();
+
+  Serial.print("Display rotation changed to ");
+  Serial.print(displayRotationMode == DISPLAY_ROTATION_INVERTED ? "180" : "0");
+  Serial.println(" degrees");
+
+  gfx->fillScreen(RGB565_BLACK);
+  redrawUI();
+  forceLvglRefresh();
 }
 
 bool isGaugeScreen()
@@ -5340,6 +5618,7 @@ void loadSettings()
   intakeAirUnitMode = prefs.getInt("intakeUnit", TEMP_UNIT_F);
   tpmsUnitMode = prefs.getInt("tpmsUnit", TPMS_UNIT_PSI);
   brightnessMode = prefs.getInt("brightness", BRIGHTNESS_BRIGHT);
+  displayRotationMode = prefs.getInt("displayRot", DISPLAY_ROTATION_NORMAL);
   connectedBleName = prefs.getString("bleName", "");
   connectedBleAddress = prefs.getString("bleAddr", "");
   mpgTripMiles = prefs.getFloat("mpgMiles", 0.0);
@@ -5405,6 +5684,12 @@ void loadSettings()
   if (brightnessMode < BRIGHTNESS_DIM || brightnessMode > BRIGHTNESS_BRIGHT)
   {
     brightnessMode = BRIGHTNESS_BRIGHT;
+  }
+
+  if (displayRotationMode != DISPLAY_ROTATION_NORMAL &&
+      displayRotationMode != DISPLAY_ROTATION_INVERTED)
+  {
+    displayRotationMode = DISPLAY_ROTATION_NORMAL;
   }
 
   if (connectedBleAddress.length() > 0)
@@ -5574,6 +5859,13 @@ bool readTouchPoint(int &x, int &y)
   if (TOUCH_FLIP_Y)
   {
     rawY = LCD_HEIGHT - rawY;
+  }
+
+  // Keep touch aligned with the display when mounted upside-down.
+  if (displayRotationMode == DISPLAY_ROTATION_INVERTED)
+  {
+    rawX = (LCD_WIDTH - 1) - rawX;
+    rawY = (LCD_HEIGHT - 1) - rawY;
   }
 
   x = rawX;
@@ -6544,6 +6836,7 @@ void setup()
     }
   }
 
+  applyDisplayRotation();
   applyBrightness();
 
   gfx->fillScreen(RGB565_BLACK);
@@ -6595,6 +6888,8 @@ void setup()
   Serial.println("BLE profiles: FFE0, FFF0, 18F0, Nordic UART - try all + ATI verification");
   Serial.println("Boot reconnect: only if saved BLE device exists");
   Serial.println("Chronograph: PWR = start/stop, BOOT = reset, swipe up/down = ring colors");
+  Serial.println("Display rotation: hold PWR + BOOT together to toggle stable 0/180-degree inversion (USB left/right mounting)");
+  Serial.println("ND2 TPMS: 720 header, DIDs 2A05/2A07/2A06/2A08, live PSI/kPa decode");
 }
 
 // =====================================================
