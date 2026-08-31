@@ -18,7 +18,7 @@
 #define BLUELINE_HAS_XPOWERS 1
 
 // =====================================================
-// BlueLine One LVGL Clean v148 BLE Scan Positions Match Main
+// BlueLine One LVGL Clean v149 BLE Scan Positions Match Main
 // =====================================================
 
 
@@ -229,6 +229,7 @@ bool hasLiveTpms[4] = {false, false, false, false};
 
 #define TPMS_UNIT_PSI 0
 #define TPMS_UNIT_KPA 1
+#define TPMS_UNIT_BAR 2
 
 int tpmsUnitMode = TPMS_UNIT_PSI;
 
@@ -248,6 +249,7 @@ int tpmsUnitMode = TPMS_UNIT_PSI;
 // Verified ND2 pressure conversion used by MiataDigitalGauge:
 //   pressure_kPa = rawPressureByte * 1.373
 //   pressure_PSI = pressure_kPa / 6.89476
+//   pressure_BAR = pressure_kPa / 100.0
 //
 // The normal response contains two data bytes after the DID.
 // The second data byte is the pressure byte; shorter responses
@@ -3314,6 +3316,11 @@ void drawTpmsTire(int x, int y, const char *cornerLabel, float psi, bool hasData
       int kpa = (int)(psi * 6.89476 + 0.5);
       snprintf(valueText, sizeof(valueText), "%d", kpa);
     }
+    else if (tpmsUnitMode == TPMS_UNIT_BAR)
+    {
+      float bar = psi * 0.0689476f;
+      snprintf(valueText, sizeof(valueText), "%.2f", bar);
+    }
     else
     {
       snprintf(valueText, sizeof(valueText), "%.1f", psi);
@@ -3324,6 +3331,10 @@ void drawTpmsTire(int x, int y, const char *cornerLabel, float psi, bool hasData
     if (tpmsUnitMode == TPMS_UNIT_KPA)
     {
       snprintf(valueText, sizeof(valueText), "---");
+    }
+    else if (tpmsUnitMode == TPMS_UNIT_BAR)
+    {
+      snprintf(valueText, sizeof(valueText), "-.--");
     }
     else
     {
@@ -3392,7 +3403,10 @@ void showTpmsGauge()
 
   createLabel(contentLayer, "TPMS", &Xolonium_pn4D32pt7b, highlight, 0, -136);
 
-  const char *unitText = tpmsUnitMode == TPMS_UNIT_KPA ? "kPa" : "PSI";
+  const char *unitText =
+    tpmsUnitMode == TPMS_UNIT_KPA ? "kPa" :
+    tpmsUnitMode == TPMS_UNIT_BAR ? "BAR" :
+                                    "PSI";
   createLabel(contentLayer, unitText, &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, 0);
 
   drawTpmsTire(-105, -80, "FL", liveTpmsPsi[0], hasLiveTpms[0], getTpmsColor(liveTpmsPsi[0], hasLiveTpms[0]));
@@ -5651,7 +5665,9 @@ void loadSettings()
   chronoRingColor = wrapRingColor(chronoRingColor);
   tpmsRingColor = wrapRingColor(tpmsRingColor);
 
-  if (tpmsUnitMode != TPMS_UNIT_PSI && tpmsUnitMode != TPMS_UNIT_KPA)
+  if (tpmsUnitMode != TPMS_UNIT_PSI &&
+      tpmsUnitMode != TPMS_UNIT_KPA &&
+      tpmsUnitMode != TPMS_UNIT_BAR)
   {
     tpmsUnitMode = TPMS_UNIT_PSI;
   }
@@ -6078,7 +6094,19 @@ void triggerLongPressTarget()
   {
     Serial.println("TPMS unit long press triggered");
 
-    tpmsUnitMode = tpmsUnitMode == TPMS_UNIT_PSI ? TPMS_UNIT_KPA : TPMS_UNIT_PSI;
+    if (tpmsUnitMode == TPMS_UNIT_PSI)
+    {
+      tpmsUnitMode = TPMS_UNIT_KPA;
+    }
+    else if (tpmsUnitMode == TPMS_UNIT_KPA)
+    {
+      tpmsUnitMode = TPMS_UNIT_BAR;
+    }
+    else
+    {
+      tpmsUnitMode = TPMS_UNIT_PSI;
+    }
+
     saveTpmsUnitSettings();
     redrawUI();
     return;
@@ -6889,7 +6917,7 @@ void setup()
   Serial.println("Boot reconnect: only if saved BLE device exists");
   Serial.println("Chronograph: PWR = start/stop, BOOT = reset, swipe up/down = ring colors");
   Serial.println("Display rotation: hold PWR + BOOT together to toggle stable 0/180-degree inversion (USB left/right mounting)");
-  Serial.println("ND2 TPMS: 720 header, DIDs 2A05/2A07/2A06/2A08, live PSI/kPa decode");
+  Serial.println("ND2 TPMS: 720 header, DIDs 2A05/2A07/2A06/2A08, live PSI/kPa/BAR decode");
 }
 
 // =====================================================
