@@ -22,7 +22,7 @@
 #define BLUELINE_HAS_XPOWERS 1
 
 // =====================================================
-// BlueLine One LVGL Clean v149 BLE Scan Positions Match Main
+// BlueLine One v156.1 - v156 + centered sun brightness overlay
 // =====================================================
 
 
@@ -677,11 +677,65 @@ int intakeAirUnitMode = TEMP_UNIT_F;
 // Brightness Settings
 // =====================================================
 
-#define BRIGHTNESS_DIM    0
+// Keep saved v155 manual mode IDs. Legacy DIM (0) is migrated to BRIGHT.
 #define BRIGHTNESS_MEDIUM 1
 #define BRIGHTNESS_BRIGHT 2
+#define BRIGHTNESS_AUTO   3
 
-int brightnessMode = BRIGHTNESS_BRIGHT;
+const int BRIGHTNESS_MEDIUM_VALUE = 150;
+const int BRIGHTNESS_BRIGHT_VALUE = 255;
+int brightnessMode = BRIGHTNESS_BRIGHT;  // Core 1 only
+int appliedBrightness = -1;              // Core 1 only
+
+// The UI publishes AUTO selection; the OBD task publishes a timestamped
+// lighting sample. A generation prevents an in-flight read from a previous
+// selection or connection from being applied to a new AUTO session.
+portMUX_TYPE autoBrightnessMux = portMUX_INITIALIZER_UNLOCKED;
+bool autoBrightnessEnabled = false;
+uint32_t autoBrightnessGeneration = 0;
+int autoTailState = -1;  // -1 unknown, 0 off, 1 on
+uint32_t autoTailSampleMs = 0;
+const uint32_t AUTO_TAIL_POLL_MS = 5000;
+const uint32_t AUTO_TAIL_RETRY_MS = 10000;
+const uint32_t AUTO_TAIL_STALE_MS = 15000;
+const uint32_t AUTO_TAIL_MONITOR_MS = 750;
+
+// Transient brightness confirmation; owned exclusively by the UI core.
+const uint32_t BRIGHTNESS_OVERLAY_MS = 1200;
+lv_obj_t *brightnessOverlay = nullptr;
+lv_obj_t *brightnessOverlayLabel = nullptr;
+uint32_t brightnessOverlayShownMs = 0;
+
+void resetAutoBrightnessState(bool enabled)
+{
+  portENTER_CRITICAL(&autoBrightnessMux);
+  autoBrightnessEnabled = enabled;
+  ++autoBrightnessGeneration;
+  autoTailState = -1;
+  autoTailSampleMs = 0;
+  portEXIT_CRITICAL(&autoBrightnessMux);
+}
+
+bool getAutoBrightnessRequest(uint32_t &generation)
+{
+  portENTER_CRITICAL(&autoBrightnessMux);
+  bool enabled = autoBrightnessEnabled;
+  generation = autoBrightnessGeneration;
+  portEXIT_CRITICAL(&autoBrightnessMux);
+  return enabled;
+}
+
+void publishAutoTailState(uint32_t generation, int state)
+{
+  uint32_t now = millis();
+  portENTER_CRITICAL(&autoBrightnessMux);
+  if (autoBrightnessEnabled && autoBrightnessGeneration == generation)
+  {
+    autoTailState = state;
+    autoTailSampleMs = now;
+  }
+  portEXIT_CRITICAL(&autoBrightnessMux);
+}
 
 // =====================================================
 // Display Rotation
@@ -3602,6 +3656,7 @@ void setDemoMode(bool on)
   }
 
   demoMode = on;
+  resetAutoBrightnessState(brightnessMode == BRIGHTNESS_AUTO && !on);
   clearLiveData();
 
   if (on)
@@ -3661,22 +3716,104 @@ void clearLiveData()
 
 int getBrightnessValue()
 {
-  if (brightnessMode == BRIGHTNESS_DIM)
-  {
-    return 60;
-  }
-
   if (brightnessMode == BRIGHTNESS_MEDIUM)
   {
-    return 150;
+    return BRIGHTNESS_MEDIUM_VALUE;
   }
 
-  return 255;
+  if (brightnessMode == BRIGHTNESS_AUTO && !demoMode && bleConnected && obdReady && obdInitDone)
+  {
+    int state;
+    uint32_t sampleMs;
+    portENTER_CRITICAL(&autoBrightnessMux);
+    state = autoTailState;
+    sampleMs = autoTailSampleMs;
+    portEXIT_CRITICAL(&autoBrightnessMux);
+    if (state == 1 && (uint32_t)(millis() - sampleMs) <= AUTO_TAIL_STALE_MS)
+    {
+      return BRIGHTNESS_MEDIUM_VALUE;
+    }
+  }
+  return BRIGHTNESS_BRIGHT_VALUE;  // manual BRIGHT or AUTO fail-bright
 }
 
+// Only the UI core writes to the display; don't resend an unchanged level.
 void applyBrightness()
 {
-  gfx->setBrightness(getBrightnessValue());
+  int value = getBrightnessValue();
+  if (value == appliedBrightness) return;
+  gfx->setBrightness(value);
+  appliedBrightness = value;
+  Serial.print("[BRIGHTNESS] applied=");
+  Serial.println(value);
+}
+
+const char *brightnessModeName()
+{
+  if (brightnessMode == BRIGHTNESS_MEDIUM) return "MEDIUM";
+  if (brightnessMode == BRIGHTNESS_AUTO) return "AUTO";
+  return "BRIGHT";
+}
+
+// Restore the centered sun motif from the legacy firmware. Use the same
+// icon for every mode; only the mode label changes. No Unicode dependency.
+void showBrightnessModeLabel()
+{
+  if (display == nullptr || !isGaugeScreen() || shiftAlertApplies()) return;
+
+  if (brightnessOverlay == nullptr)
+  {
+    brightnessOverlay = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(brightnessOverlay, 230, 178);
+    lv_obj_center(brightnessOverlay);
+    lv_obj_set_style_bg_color(brightnessOverlay, lv_color_hex(0x080808), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(brightnessOverlay, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_set_style_border_width(brightnessOverlay, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_color(brightnessOverlay, lv_color_hex(0x00AEEF), LV_PART_MAIN);
+    lv_obj_set_style_radius(brightnessOverlay, 24, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(brightnessOverlay, 0, LV_PART_MAIN);
+    lv_obj_set_style_outline_width(brightnessOverlay, 0, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(brightnessOverlay, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(brightnessOverlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(brightnessOverlay, LV_OBJ_FLAG_CLICKABLE);
+
+    // Eight rays and a filled sun center, drawn using existing LVGL helpers.
+    const uint32_t sunColor = 0x00D8FF;
+    const int sunY = -24;
+    const int rayX[8] = {42, 30, 0, -30, -42, -30, 0, 30};
+    const int rayY[8] = {0, 30, 42, 30, 0, -30, -42, -30};
+    lv_obj_t *sun = createDot(brightnessOverlay, 0, sunY, 42, sunColor, LV_OPA_COVER);
+    lv_obj_clear_flag(sun, LV_OBJ_FLAG_CLICKABLE);
+    for (int i = 0; i < 8; ++i)
+    {
+      lv_obj_t *ray = createDot(brightnessOverlay, rayX[i], sunY + rayY[i],
+                               9, sunColor, LV_OPA_COVER);
+      lv_obj_clear_flag(ray, LV_OBJ_FLAG_CLICKABLE);
+    }
+
+    brightnessOverlayLabel = createLabel(brightnessOverlay, brightnessModeName(),
+        &Xolonium_pn4D24pt7b, 0xFFFFFF, 0, 52);
+    lv_obj_clear_flag(brightnessOverlayLabel, LV_OBJ_FLAG_CLICKABLE);
+  }
+
+  lv_label_set_text(brightnessOverlayLabel, brightnessModeName());
+  lv_obj_align(brightnessOverlayLabel, LV_ALIGN_CENTER, 0, 52);
+  lv_obj_move_foreground(brightnessOverlay);
+  brightnessOverlayShownMs = millis();
+}
+
+void serviceBrightness()
+{
+  // Even while a monitor read is pending, stale data must fail bright.
+  applyBrightness();
+  if (brightnessOverlay != nullptr &&
+      (!isGaugeScreen() || shiftAlertApplies() ||
+       (uint32_t)(millis() - brightnessOverlayShownMs) >= BRIGHTNESS_OVERLAY_MS))
+  {
+    lv_obj_delete(brightnessOverlay);  // also deletes the icon and label
+    brightnessOverlay = nullptr;
+    brightnessOverlayLabel = nullptr;
+  }
 }
 
 void saveBrightnessSettings()
@@ -3737,18 +3874,16 @@ bool isGaugeScreen()
 
 void cycleBrightness()
 {
-  brightnessMode++;
-
-  if (brightnessMode > BRIGHTNESS_BRIGHT)
-  {
-    brightnessMode = BRIGHTNESS_DIM;
-  }
-
+  // MEDIUM -> BRIGHT -> AUTO -> MEDIUM (same double-tap gesture).
+  brightnessMode = brightnessMode == BRIGHTNESS_AUTO
+      ? BRIGHTNESS_MEDIUM : brightnessMode + 1;
+  resetAutoBrightnessState(brightnessMode == BRIGHTNESS_AUTO && !demoMode);
   applyBrightness();
   saveBrightnessSettings();
+  showBrightnessModeLabel();
 
-  Serial.print("Brightness mode: ");
-  Serial.println(brightnessMode);
+  Serial.print("[BRIGHTNESS] mode=");
+  Serial.println(brightnessModeName());
 }
 
 bool checkDoubleTap(int x, int y)
@@ -4032,6 +4167,7 @@ void disconnectBle()
   connectedBleName = "";
   connectedBleAddress = "";
   bleStatusText = "DISCONNECTED";
+  resetAutoBrightnessState(brightnessMode == BRIGHTNESS_AUTO && !demoMode);
 
   clearLiveData();
   resetObdLatency();
@@ -4301,6 +4437,7 @@ bool connectToBleResult(int index, int failReturnState)
 
   initBleIfNeeded();
 
+  resetAutoBrightnessState(brightnessMode == BRIGHTNESS_AUTO && !demoMode);
   clearLiveData();
 
   String name = bleResults[index].name;
@@ -4479,6 +4616,7 @@ bool connectToSavedBleQuiet()
   ObdLinkGuard linkGuard;   // core 0 polling stays off the link until this returns
 
   initBleIfNeeded();
+  resetAutoBrightnessState(brightnessMode == BRIGHTNESS_AUTO && !demoMode);
   clearLiveData();
 
   String savedName = connectedBleName.length() > 0 ? connectedBleName : "SAVED DEVICE";
@@ -5968,6 +6106,222 @@ void handleSerialCommands()
   }
 }
 
+// =====================================================
+// v156: AUTO brightness, passive Mazda 0x09A TNS monitor
+// =====================================================
+// Signal attribution: berumiya 990S labo, CAN_DBC_6thGenMazda (CC BY 4.0)
+// https://github.com/berumiya/CAN_DBC_6thGenMazda
+// HS_BCMM ID 154 (0x09A), Headlight 7|4@0+: 0 Off, 2 TNS,
+// 3 TNS+Low, 12 High. Inferred lighting state, not bulb feedback.
+// No 0x091, PanelLight, or vehicle control commands are used.
+
+// Strictly accept an 11-bit 09A ID and eight complete data bytes, with
+// optional ELM DLC digit 8. Support both spaced and compact output.
+bool parseAutoTailFrame(const char *line, uint8_t *data)
+{
+  char compact[21];
+  size_t n = 0;
+  for (const char *p = line; *p; ++p)
+  {
+    if (*p == ' ' || *p == '\t') continue;
+    if (hexDigitValue(*p) < 0 || n >= sizeof(compact) - 1) return false;
+    compact[n++] = *p;
+  }
+  if ((n != 19 && n != 20) || compact[0] != '0' || compact[1] != '9' ||
+      hexDigitValue(compact[2]) != 10) return false;
+  size_t pos = 3;
+  if (n == 20 && compact[pos++] != '8') return false;
+  for (int i = 0; i < 8; ++i)
+  {
+    int hi = hexDigitValue(compact[pos++]);
+    int lo = hexDigitValue(compact[pos++]);
+    data[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return true;
+}
+
+int decodeAutoTailState(uint8_t firstByte)
+{
+  switch ((firstByte >> 4) & 0x0F)
+  {
+    case 0: return 0;
+    case 2: case 3: case 12: return 1;
+    default: return -1;  // undocumented state: never guess
+  }
+}
+
+bool autoTailAtOk(const char *command)
+{
+  String response = sendObdCommand(command, 300);
+  response.toUpperCase();
+  return response.indexOf("OK") >= 0 && response.indexOf('>') >= 0;
+}
+
+// Stop ATMA with a single space (any character stops monitoring). Do not
+// send an empty CR, which could repeat ATMA if the adapter just stopped.
+bool stopAutoTailMonitor(bool promptSeen)
+{
+  if (promptSeen || obdRxHasPrompt()) return true;
+  if (!bleClient || !bleClient->isConnected() || !obdWriteCharacteristic)
+    return false;
+  uint8_t stop = ' ';
+  obdWriteCharacteristic->writeValue(&stop, 1, obdWriteWithResponse);
+  uint32_t start = millis();
+  while ((uint32_t)(millis() - start) < 500)
+  {
+    if (obdRxHasPrompt()) return true;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  if (obdRxHasPrompt()) return true;
+  // Some BLE ELM clones buffer input until CR. Try the original sniffer's
+  // stop method only if the first attempt did not produce a prompt.
+  if (!sendObdCommandRaw("")) return false;
+  start = millis();
+  while ((uint32_t)(millis() - start) < 500)
+  {
+    if (obdRxHasPrompt()) return true;
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  return obdRxHasPrompt();
+}
+
+// Restore the existing OBD parser settings. Do not change the CAN protocol
+// or transmit header; the normal poll task already owns those settings.
+// If restoration fails, the caller must not send live PID requests into
+// an adapter still in monitor/raw/filter mode.
+bool restoreAutoTailAdapter()
+{
+  bool filterOk = autoTailAtOk("ATCRA");
+  if (!filterOk) filterOk = autoTailAtOk("ATAR");
+  bool formatOk = autoTailAtOk("ATCAF1");
+  bool spacesOk = autoTailAtOk("ATS0");
+  bool headersOk = autoTailAtOk("ATH0");
+  return filterOk && formatOk && spacesOk && headersOk;
+}
+
+// Core 0 only, called under the existing recursive OBD link guard.
+void pollAutoTailBrightness()
+{
+  static uint32_t lastGeneration = 0;
+  static uint32_t lastPollMs = 0;
+  static uint32_t nextIntervalMs = 0;
+  uint32_t generation;
+  if (!getAutoBrightnessRequest(generation)) return;
+  if (!bleConnected || !obdReady || !obdInitDone || !obdCharacteristic ||
+      !obdWriteCharacteristic || obdLinkLost || demoMode || !isGaugeScreen() ||
+      currentScreen == SCREEN_TPMS || tpmsDebugHeaderSet) return;
+
+  if (lastGeneration != generation)
+  {
+    lastGeneration = generation;
+    nextIntervalMs = 0;  // first read immediately after selecting AUTO
+  }
+  if ((uint32_t)(millis() - lastPollMs) < nextIntervalMs) return;
+  nextIntervalMs = AUTO_TAIL_RETRY_MS;
+  lastPollMs = millis();
+
+  // Match the tester's sniffer configuration. Restrict the stream to 09A
+  // instead of flooding the BLE link with every CAN frame. The parser
+  // tolerates either DLC setting; unsupported optional AT commands are avoided.
+  bool configured = autoTailAtOk("ATH1") && autoTailAtOk("ATS1") &&
+                    autoTailAtOk("ATCAF0") && autoTailAtOk("ATCRA09A");
+  bool monitorStarted = false;
+  bool promptSeen = false;
+  int state = -1;
+  bool frameSeen = false;
+  uint8_t data[8] = {};
+  uint8_t lastData[8] = {};
+  String pending;
+  String diagnostic;
+  pending.reserve(64);
+  diagnostic.reserve(160);
+  bool discardLine = false;
+
+  if (configured)
+  {
+    clearObdRxBuffer();
+    monitorStarted = sendObdCommandRaw("ATMA");
+    uint32_t start = millis();
+    while (monitorStarted && (uint32_t)(millis() - start) < AUTO_TAIL_MONITOR_MS)
+    {
+      uint32_t currentGeneration;
+      if (!getAutoBrightnessRequest(currentGeneration) || currentGeneration != generation ||
+          !bleClient || !bleClient->isConnected() || currentScreen == SCREEN_TPMS) break;
+      vTaskDelay(pdMS_TO_TICKS(5));
+      String chunk = obdRxTake();
+      if (diagnostic.length() < 150)
+        diagnostic += chunk.substring(0, 150 - diagnostic.length());
+      for (unsigned int i = 0; i < chunk.length(); ++i)
+      {
+        char c = chunk[i];
+        if (c == '\r' || c == '\n' || c == '>')
+        {
+          if (!discardLine && parseAutoTailFrame(pending.c_str(), data))
+          {
+            frameSeen = true;
+            memcpy(lastData, data, sizeof(lastData));
+            state = decodeAutoTailState(data[0]);
+          }
+          pending = "";
+          discardLine = false;
+          if (c == '>') promptSeen = true;
+        }
+        else if (!discardLine)
+        {
+          if (pending.length() < 64) pending += c;
+          else { pending = ""; discardLine = true; }
+        }
+      }
+      if (state >= 0 || promptSeen) break;
+    }
+  }
+
+  bool stopped = !monitorStarted || stopAutoTailMonitor(promptSeen);
+  bool restored = false;
+  if (stopped)
+  {
+    clearObdRxBuffer();
+    restored = restoreAutoTailAdapter();
+  }
+  lastPollMs = millis();  // interval measured after adapter is ready again
+
+  if (!restored)
+  {
+    Serial.println("[AUTO DIM] Adapter restore failed; disconnecting to protect normal OBD polling");
+    publishAutoTailState(generation, -1);
+    obdLinkLost = true;  // existing core 1 disconnect path
+    return;
+  }
+
+  if (frameSeen)
+  {
+    Serial.print("[AUTO DIM] 09A DATA=");
+    printCanSniffBytes(lastData, 8);
+    Serial.print(" TNS_STATE=0x");
+    Serial.print((lastData[0] >> 4) & 0x0F, HEX);
+    Serial.print(" TAILS=");
+    Serial.print(state == 1 ? "ON" : state == 0 ? "OFF" : "UNKNOWN");
+    Serial.print(" AUTO=");
+    Serial.println(state == 1 ? "MEDIUM (150)" : "BRIGHT (255)");
+    publishAutoTailState(generation, state);
+    if (state >= 0) nextIntervalMs = AUTO_TAIL_POLL_MS;
+  }
+  else
+  {
+    Serial.print("[AUTO DIM] ");
+    Serial.println(configured ? "No valid 09A frame within 750 ms" : "Monitor configuration rejected");
+    if (diagnostic.length())
+    {
+      diagnostic.replace('\r', ' ');
+      diagnostic.replace('\n', ' ');
+      Serial.print("[AUTO DIM] RAW: ");
+      Serial.println(diagnostic);
+    }
+    // Preserve the last known value for a short missed capture; the UI
+    // fails bright once that sample is older than AUTO_TAIL_STALE_MS.
+  }
+}
+
 // Core 0 task: owns live-data and TPMS polling once a link is up.
 void obdPollTask(void *param)
 {
@@ -5979,9 +6333,16 @@ void obdPollTask(void *param)
       // TPMS debug manages its own CAN header.
       // Run it before normal polling so 7DF is restored immediately when leaving.
       pollCanSniff();      // Serial "sniff" command (debug), runs alone
-      pollTpmsDebug();
-      pollFuelLevel();     // fuel screen: level every 10 s (header 0x720 and back)
-      pollObdLiveData();
+      if (!obdLinkLost)
+      {
+        pollTpmsDebug();  // restores 7DF when leaving TPMS before AUTO runs
+        pollAutoTailBrightness();
+        if (!obdLinkLost)
+        {
+          pollFuelLevel();  // fuel screen: level every 10 s (header 0x720 and back)
+          pollObdLiveData();
+        }
+      }
     }
 
     // Gives core 1 a window to take the link for connect/disconnect,
@@ -7143,10 +7504,11 @@ void loadSettings()
   // Temperature is one setting on the UNITS page; older builds saved two.
   coolantUnitMode = intakeAirUnitMode;
 
-  if (brightnessMode < BRIGHTNESS_DIM || brightnessMode > BRIGHTNESS_BRIGHT)
+  if (brightnessMode < BRIGHTNESS_MEDIUM || brightnessMode > BRIGHTNESS_AUTO)
   {
-    brightnessMode = BRIGHTNESS_BRIGHT;
+    brightnessMode = BRIGHTNESS_BRIGHT;  // includes saved v155 DIM
   }
+  resetAutoBrightnessState(brightnessMode == BRIGHTNESS_AUTO);
 
   if (displayRotationMode != DISPLAY_ROTATION_NORMAL &&
       displayRotationMode != DISPLAY_ROTATION_INVERTED)
@@ -8326,7 +8688,7 @@ void setup()
   delay(2000);
 
   Serial.println();
-  Serial.println("BlueLine One v68 Clear Boot Before Gauge");
+  Serial.println("BlueLine One v156.1 - TNS AUTO brightness + sun overlay");
 
   // Created before any BLE activity: the notify callback and the connect
   // code use these from the start.
@@ -8405,6 +8767,7 @@ void setup()
 
   Serial.println("Ready");
   Serial.println("Swipe left/right = gauges");
+  Serial.println("Double tap = MEDIUM / BRIGHT / AUTO (Mazda 09A TNS)");
   Serial.println("Ring colors: Settings -> SCREENS -> RING (presets, slider, or OFF per screen)");
   Serial.println("Settings screen (end of rotation): BLE, shift lights, screens, rotate");
   Serial.println("Units: Settings -> UNITS (speed, temperature, fuel economy, tire pressure, airflow)");
@@ -8437,6 +8800,8 @@ void loop()
     obdLinkLost = false;
     redrawUI();
   }
+
+  serviceBrightness();  // apply AUTO samples and expire the sun overlay on core 1
 
   if (obdLiveDataChanged)
   {
