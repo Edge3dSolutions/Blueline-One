@@ -10,6 +10,10 @@
 #include <BLEAdvertisedDevice.h>
 #include <BLEClient.h>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+
 #include "Arduino_GFX_Library.h"
 #include "pin_config.h"
 #include "TouchDrv.hpp"
@@ -26,13 +30,29 @@
 // Fonts
 // =====================================================
 
-LV_FONT_DECLARE(Xolonium_pn4D12pt7b);
 LV_FONT_DECLARE(Xolonium_pn4D18pt7b);
 LV_FONT_DECLARE(Xolonium_pn4D24pt7b);
 LV_FONT_DECLARE(Xolonium_pn4D32pt7b);
 LV_FONT_DECLARE(Xolonium_pn4D48pt7b);
 LV_FONT_DECLARE(Xolonium_pn4D60pt7b);
 LV_FONT_DECLARE(Xolonium_pn4D72pt7b);
+LV_FONT_DECLARE(Xolonium_digits112);   // digits, "-", ".", "%", "C", "F", "V" and degree sign only
+LV_FONT_DECLARE(Xolonium_digits124);   // digits + "-" only, RPM screen (ring on)
+LV_FONT_DECLARE(Xolonium_digits134);   // digits + "-" only, RPM screen (ring off) and shift alert
+LV_FONT_DECLARE(Xolonium_digits140);   // digits + "-" only, speed screen
+
+// =====================================================
+// Splash Image
+// =====================================================
+
+LV_IMAGE_DECLARE(splash_image);
+
+const unsigned long SPLASH_HOLD_MS = 2000;
+
+// Boot screen state (see drawBootScreenBase). Reset by createBlueLineUI(),
+// which clears the boot screen.
+lv_obj_t *bootStatusLabel = nullptr;
+bool bootScreenDrawn = false;
 
 // =====================================================
 // Display
@@ -112,15 +132,7 @@ const unsigned long SWIPE_MAX_TIME = 1200;
 const unsigned long TOUCH_RELEASE_GRACE = 180;
 
 #define LONG_TARGET_NONE  0
-#define LONG_TARGET_BT    1
-#define LONG_TARGET_GEAR  2
-#define LONG_TARGET_UNIT  3
-#define LONG_TARGET_COOLANT_UNIT 4
-#define LONG_TARGET_INTAKE_AIR_UNIT 5
-#define LONG_TARGET_MPG_UNIT 6
 #define LONG_TARGET_MPG_RESET 7
-#define LONG_TARGET_TPMS_UNIT 8
-#define LONG_TARGET_AIRFLOW_UNIT 9
 
 int longPressTarget = LONG_TARGET_NONE;
 
@@ -153,10 +165,71 @@ const int SHIFT_RPM_HOLD_STEP = 250;
 #define SCREEN_INTAKE_AIR     5
 #define SCREEN_AIRFLOW        6
 #define SCREEN_MPG            7
-#define SCREEN_CHRONO         8
 #define SCREEN_TPMS           9
 #define SCREEN_BLE_MENU       11
 #define SCREEN_SHIFT_SETTINGS 12
+#define SCREEN_SETTINGS       14   // in the swipe rotation after the last gauge
+#define SCREEN_SCREENS_SETUP  15
+#define SCREEN_UNITS_SETUP    16
+#define SCREEN_RING_SETUP     17   // Settings -> SCREENS -> RING (ring color page)
+#define SCREEN_FUEL           18
+#define SCREEN_BATTERY_SETUP  19   // Settings -> BATTERY (battery type)
+
+// Swipe order of the gauge screens. Settings always follows the last one.
+// Reorder this list to change the rotation. At most 32 entries (bitmask).
+const int GAUGE_ORDER[] = {
+  SCREEN_ALL_IN_ONE,
+  SCREEN_RPM,
+  SCREEN_SPEED,
+  SCREEN_THROTTLE,
+  SCREEN_INTAKE_AIR,
+  SCREEN_COOLANT,
+  SCREEN_BATTERY,
+  SCREEN_TPMS,
+  SCREEN_AIRFLOW,
+  SCREEN_MPG,
+  SCREEN_FUEL      // added last so the saved hidden-screen bits of the others keep their places
+};
+const int GAUGE_COUNT = sizeof(GAUGE_ORDER) / sizeof(GAUGE_ORDER[0]);
+
+// Names shown on the SCREENS setup page, same order as GAUGE_ORDER.
+const char *const GAUGE_NAMES[] = {
+  "ALL-IN-ONE",
+  "RPM",
+  "SPEED",
+  "THROTTLE",
+  "INTAKE AIR",
+  "COOLANT",
+  "BATTERY",
+  "TPMS",
+  "AIRFLOW",
+  "MPG",
+  "FUEL"
+};
+
+// Bit i set = GAUGE_ORDER[i] hidden from the rotation. Saved as "hiddenScreens".
+uint32_t hiddenScreensMask = 0;
+// Ring off per gauge, one bit per GAUGE_ORDER index (like hiddenScreensMask).
+// Kept apart from the ring color so turning the ring back on restores it.
+uint32_t ringOffMask = 0;
+int screensEditIndex = 0;
+
+// DEMO: fills every gauge with 8s while no car is connected, to check the
+// layouts on the bench. Not saved; off at power-up and when BLE connects.
+bool demoMode = false;
+const int DEMO_SPEED = 188;     // widest realistic speed (max 199)
+const int DEMO_COOLANT = 201;   // coolant screen, shown in both units
+const int DEMO_INTAKE = 101;    // intake air (Intake Air and All-In-One), shown in both units
+
+// UNITS settings page: one quantity at a time, CHANGE cycles its unit.
+#define UNITS_ITEM_SPEED    0
+#define UNITS_ITEM_TEMP     1
+#define UNITS_ITEM_FUEL     2
+#define UNITS_ITEM_TIRE     3
+#define UNITS_ITEM_AIRFLOW  4
+#define UNITS_ITEM_FUEL_LEVEL 5
+#define UNITS_ITEM_COUNT    6
+int unitsEditIndex = 0;
 
 int currentScreen = SCREEN_ALL_IN_ONE;
 int lastGaugeScreen = SCREEN_ALL_IN_ONE;
@@ -175,7 +248,15 @@ int lastGaugeScreen = SCREEN_ALL_IN_ONE;
 #define RING_SYNTHWAVE 7
 #define RING_OFF       8
 
-const int RING_COLOR_COUNT = 9;
+const int RING_COLOR_COUNT = 9;   // presets 0..8, OFF last
+
+// Custom ring color from the RING page slider: stored in the same per-gauge
+// ring value as the presets, as RING_CUSTOM_BASE + hue (0..359).
+// (Macros, not functions, so the Arduino prototype generator is not
+// triggered this early in the file.)
+#define RING_CUSTOM_BASE 100
+#define isCustomRing(mode)  ((mode) >= RING_CUSTOM_BASE && (mode) < RING_CUSTOM_BASE + 360)
+#define customRingHue(mode) ((mode) - RING_CUSTOM_BASE)
 
 int batteryRingColor = RING_CYAN;
 int allInOneRingColor = RING_CYAN;
@@ -186,8 +267,8 @@ int throttleRingColor = RING_CYAN;
 int intakeAirRingColor = RING_CYAN;
 int airflowRingColor = RING_CYAN;
 int mpgRingColor = RING_CYAN;
-int chronoRingColor = RING_BLUE;
 int tpmsRingColor = RING_CYAN;
+int fuelRingColor = RING_CYAN;
 
 // =====================================================
 // Live OBD Values
@@ -198,6 +279,33 @@ bool hasLiveVoltage = false;
 
 const float BATTERY_MIN_VOLTAGE = 11.8;
 const float BATTERY_MAX_VOLTAGE = 13.6;
+
+// Battery type (Settings -> BATTERY), saved as "batteryType". The battery
+// gauge's 4 bars use resting (engine off) voltages for the type; with the
+// engine running the alternator keeps any type at 4 bars.
+#define BATTERY_TYPE_LEAD_ACID 0
+#define BATTERY_TYPE_AGM       1
+#define BATTERY_TYPE_LIFEPO4   2
+#define BATTERY_TYPE_COUNT     3
+
+int batteryType = BATTERY_TYPE_LEAD_ACID;
+
+const char *const BATTERY_TYPE_NAMES[BATTERY_TYPE_COUNT] = {
+  "LEAD ACID",
+  "AGM",
+  "LIFEPO4"
+};
+
+// Voltage at which 1, 2, 3 and 4 bars light. Below the first: 0 bars.
+//                                          1 Low   2 Fair  3 Good  4 High
+const float BATTERY_BAR_VOLTS[BATTERY_TYPE_COUNT][4] = {
+  {12.0f, 12.2f, 12.4f, 12.6f},   // flooded lead-acid
+  {12.0f, 12.3f, 12.6f, 12.8f},   // AGM
+  {12.9f, 13.0f, 13.1f, 13.3f}    // LiFePO4
+};
+
+// At or above this the alternator is charging: the voltage shows blue.
+const float BATTERY_CHARGING_VOLTS[BATTERY_TYPE_COUNT] = {13.2f, 13.3f, 13.6f};
 
 int liveRpm = 0;
 bool hasLiveRpm = false;
@@ -261,44 +369,58 @@ const unsigned long TPMS_DEBUG_POLL_INTERVAL = 750;
 unsigned long lastTpmsUpdateMs[4] = {0, 0, 0, 0};
 const unsigned long TPMS_STALE_TIME = 10000;
 
+// =====================================================
+// Fuel Level
+// =====================================================
+//
+// Primary source: Mazda ReadDataByIdentifier 22 61 B1, header 0x720 (reply
+// from 0x728), the same module the TPMS readings come from. The first data
+// byte after "62 61 B1" is the level in liters (FUEL_61B1_LITERS_PER_COUNT
+// scales it if your car turns out to use another unit; the Serial monitor
+// logs every raw reply as [FUEL]).
+// Fallback: if 22 61B1 does not answer FUEL_61B1_MAX_FAILURES times in a row,
+// standard PID 01 2F (fuel level 0-100%, 100 * A / 255) times the tank size.
+// The Mazda PID is tried again each time the fuel screen is opened.
+// The level is read every FUEL_POLL_INTERVAL; between reads the fuel screen
+// polls speed and MAF like the MPG screen, so the average MPG (and the range
+// shown on the fuel screen) keeps updating there too.
+const float FUEL_TANK_LITERS = 45.0f;            // ND MX-5: 45 L (11.9 US gal)
+const float FUEL_RESERVE_LITERS = 5.6f;          // bar is empty here (1/8 tank); the amount left shows below it
+const float FUEL_61B1_LITERS_PER_COUNT = 1.0f;
+const float LITERS_PER_US_GALLON = 3.78541f;
+const int FUEL_61B1_MAX_FAILURES = 3;
+const unsigned long FUEL_POLL_INTERVAL = 10000;  // fuel level changes slowly
+const unsigned long FUEL_RETRY_INTERVAL = 2000;  // after a failed read
+const unsigned long FUEL_STALE_TIME = 35000;     // ~3 missed reads
+
+#define FUEL_LEVEL_UNIT_GAL 0
+#define FUEL_LEVEL_UNIT_L   1
+
+int fuelLevelUnitMode = FUEL_LEVEL_UNIT_GAL;
+
+float liveFuelLiters = 0.0;
+bool hasLiveFuel = false;
+unsigned long lastFuelUpdateMs = 0;
+unsigned long lastFuelPollTime = 0;
+bool fuelScreenActive = false;     // fuel screen was shown on the last poll
+bool fuelLastReadOk = false;
+bool fuelUseStandardPid = false;   // true after 22 61B1 failed; uses 01 2F
+int fuel61B1Failures = 0;
+
 
 // =====================================================
-// Chronograph / Tachymetre
+// Hardware Buttons
 // =====================================================
-
-#define CHRONO_MODE_0_60    0
-#define CHRONO_MODE_30_70   1
-#define CHRONO_MODE_60_100  2
-const int CHRONO_MODE_COUNT = 3;
-
-int chronoMode = CHRONO_MODE_0_60;
-bool chronoRunning = false;
-unsigned long chronoStartMillis = 0;
-unsigned long chronoElapsedMillis = 0;
-unsigned long lastChronoRedrawTime = 0;
-const unsigned long CHRONO_SECOND_HAND_TICK_MS = 1000; // 1 tick per second, like a classic stopwatch
-const unsigned long CHRONO_REDRAW_INTERVAL = 20;        // check often, but redraw only when the visible tick changes
-unsigned long lastChronoVisualTick = 0xFFFFFFFF;
-int chronoPollStep = 0;
-
-// Hardware button support for the watch-style chrono controls.
-// BOOT is GPIO0 on ESP32-S3 boards and starts/stops the chronograph.
- // Screen tap resets the chronograph.
-#define CHRONO_POWER_BUTTON_PIN -1    // PWR uses AXP2101 PMU, not a normal GPIO
-#define CHRONO_BOOT_BUTTON_PIN   0    // start/stop using BOOT button
-
-bool chronoPowerButtonLast = true;
-bool chronoBootButtonLast = true;
-unsigned long lastChronoButtonTime = 0;
-const unsigned long CHRONO_BUTTON_DEBOUNCE = 180;
+//
+// BOOT is GPIO0. PWR is read through the AXP2101 PMU interrupt.
+// Hold BOOT, then hold PWR until the PMU reports a long press, to
+// toggle the 180-degree display rotation.
+#define BOOT_BUTTON_PIN 0
 
 #if BLUELINE_HAS_XPOWERS
-XPowersPMU chronoPower;
-bool chronoPowerReady = false;
+XPowersPMU pmu;
+bool pmuReady = false;
 #endif
-
-static lv_point_precise_t chronoLinePoints[120][2];
-int chronoLinePointIndex = 0;
 
 bool bleConnected = false;
 bool obdReady = false;
@@ -350,6 +472,16 @@ struct BleCandidate
 
 BleCandidate bleResults[BLE_MAX_RESULTS];
 int bleResultCount = 0;
+int bleSelectIndex = 0;   // device shown on the SCAN result page (PREV / NEXT)
+
+// SCAN result page: PREV / CONNECT / NEXT row, BACK centered below (screen
+// pixels, same row as the shift setup page). Touch areas: x - 44, y - 37, 88 x 92.
+const int BLE_SELECT_PREV_X    = 120;
+const int BLE_SELECT_CONNECT_X = 233;
+const int BLE_SELECT_NEXT_X    = 346;
+const int BLE_SELECT_ROW_Y     = 250;
+const int BLE_SELECT_BACK_X    = 233;
+const int BLE_SELECT_BACK_Y    = 355;
 
 String bleStatusText = "READY";
 String connectedBleName = "";
@@ -382,8 +514,72 @@ const unsigned long AUTO_RECONNECT_RETRY_DELAY = 1500;
 // OBD polling
 // =====================================================
 
+// Filled by the BLE stack's notify callback (its own task). Always go through
+// the obdRx* helpers below, which guard it with obdRxMutex.
 String obdRxBuffer = "";
 bool obdNotifyReady = false;
+
+// =====================================================
+// Dual-core OBD polling
+// =====================================================
+//
+// Core 1 (Arduino loop): touch, buttons, LVGL drawing, BLE scan/connect.
+// Core 0 (obdPollTask):  live-data + TPMS polling over the connected link.
+//
+// Rules:
+//  - Only core 1 may touch LVGL or call redrawUI(). The poll task raises
+//    obdLiveDataChanged / obdLinkLost and loop() acts on them.
+//  - obdLinkMutex is held by whoever is using the BLE link: one poll
+//    iteration, a connect, or a disconnect. The task can never poll a
+//    half-built or half-torn-down connection. It is recursive because the
+//    connect code calls disconnect/send helpers that also take it.
+//  - Settings (Preferences/NVS) are only saved from core 1.
+TaskHandle_t obdPollTaskHandle = nullptr;
+SemaphoreHandle_t obdLinkMutex = nullptr;
+SemaphoreHandle_t obdRxMutex = nullptr;
+volatile bool obdLiveDataChanged = false;
+volatile bool obdLinkLost = false;
+
+// OBD round-trip latency (Settings -> LATENCY). Measured in sendObdCommand
+// on core 0 (poll task only): from just before the command is written until
+// the ELM '>' prompt arrives. Kept as a running average over ~8 commands,
+// stored x8 so the integer math keeps a fraction. Timeouts are not averaged
+// in; they set obdLatencyTimedOut so the label shows "-- ms" for that cycle.
+bool showObdLatency = false;              // saved setting, core 1 only
+volatile uint32_t obdLatencyAvgX8 = 0;
+volatile bool obdLatencyHasValue = false;
+volatile bool obdLatencyTimedOut = false;
+
+struct ObdLinkGuard
+{
+  ObdLinkGuard()  { if (obdLinkMutex) xSemaphoreTakeRecursive(obdLinkMutex, portMAX_DELAY); }
+  ~ObdLinkGuard() { if (obdLinkMutex) xSemaphoreGiveRecursive(obdLinkMutex); }
+};
+
+bool inObdPollTask()
+{
+  return obdPollTaskHandle != nullptr &&
+         xTaskGetCurrentTaskHandle() == obdPollTaskHandle;
+}
+
+void obdRxLock()   { if (obdRxMutex) xSemaphoreTake(obdRxMutex, portMAX_DELAY); }
+void obdRxUnlock() { if (obdRxMutex) xSemaphoreGive(obdRxMutex); }
+
+String obdRxSnapshot()
+{
+  obdRxLock();
+  String copy = obdRxBuffer;
+  obdRxUnlock();
+  return copy;
+}
+
+bool obdRxHasPrompt()
+{
+  obdRxLock();
+  bool hasPrompt = obdRxBuffer.indexOf('>') >= 0;
+  obdRxUnlock();
+  return hasPrompt;
+}
 bool obdInitDone = false;
 
 unsigned long lastObdPollTime = 0;
@@ -393,7 +589,23 @@ const unsigned long OBD_POLL_INTERVAL = 120;
 // OBD over BLE still has hardware limits, but this reduces intentional wait time.
 #define RPM_TURBO_MODE true
 const unsigned long RPM_TURBO_INTERVAL = 50;
-const unsigned long RPM_TURBO_TIMEOUT = 55;
+
+// OBD answer timeouts (getCurrentGaugeObdTimeout). They are only a ceiling:
+// a request moves on as soon as the adapter's '>' prompt arrives, so a
+// generous timeout costs nothing when the answer is on time. Too tight
+// (55 ms before) cuts off normal answers: after the car replies, the adapter
+// keeps listening up to ~40 ms (ATST0A / adaptive timing) for other ECUs.
+const unsigned long OBD_FAST_TIMEOUT = 150;   // RPM, speed, throttle, MAF
+const unsigned long OBD_SLOW_TIMEOUT = 250;   // coolant, intake air, 0142
+
+// After a timeout, wait up to this long for the late '>' before the next
+// request. Sending while the adapter is still busy interrupts it ("STOPPED")
+// or mixes its late answer into the next reply, so one miss would spoil two.
+const unsigned long OBD_RESYNC_MS = 200;
+
+// A missed reading keeps the last value on screen for this long before the
+// gauge shows "---", so a single miss doesn't flash the value.
+const unsigned long OBD_VALUE_HOLD_MS = 1000;
 
 #define OBD_POLL_VOLTAGE  0
 #define OBD_POLL_RPM      1
@@ -406,9 +618,14 @@ const unsigned long RPM_TURBO_TIMEOUT = 55;
 int obdPollStep = OBD_POLL_VOLTAGE;
 int mpgPollStep = 0; // 0 = speed, 1 = MAF for Average MPG screen
 
-// All-In-One RPM-priority batch/turbo style polling:
-// 0 = RPM, 1 = Speed, 2 = RPM, 3 = Throttle, 4 = RPM, 5 = Intake Air
+// All-In-One RPM-priority polling, back to back like the RPM page:
+// 0 = RPM, 1 = Speed, 2 = RPM, 3 = Throttle.
+// Intake air changes slowly: about once a second it takes the place of
+// speed or throttle in slot 1 or 3.
+// While the shift alert shows, only RPM is polled and the rotation waits.
+const unsigned long ALL_IN_ONE_INTAKE_INTERVAL = 1000;
 int allInOnePollStep = 0;
+unsigned long allInOneIntakePollMs = 0;   // last intake air poll, 0 = not yet
 
 // =====================================================
 // Average MPG
@@ -490,26 +707,46 @@ int lastTapY = 0;
 // Shift Light Settings
 // =====================================================
 
-const int SHIFT_STEP_COUNT = 10;
+// One shift point drives everything:
+//  - the shift-light dots spread evenly from shiftLightStartRpm up to shiftRpm
+//  - at shiftRpm the All-In-One and RPM screens turn solid red (see Shift Alert)
+int shiftRpm = 6500;
+int shiftLightStartRpm = 4500;
 
-int selectedShiftStep = 0;
+#define SHIFT_EDIT_SHIFT 0
+#define SHIFT_EDIT_START 1
+int shiftEditField = SHIFT_EDIT_SHIFT;
 
-int shiftLightRpm[SHIFT_STEP_COUNT] = {
-  750, 1500, 2250, 3000,
-  3750, 4500, 5250,
-  6000, 6750,
-  7500
-};
-
-const int SHIFT_RPM_MIN = 500;
+const int SHIFT_RPM_MIN = 5000;
 const int SHIFT_RPM_MAX = 9000;
-const int SHIFT_RPM_STEP = 25;
+const int SHIFT_START_RPM_MIN = 750;
+const int SHIFT_START_GAP_MIN = 500;   // lights start at least this far below the shift point
+const int SHIFT_RPM_STEP = 50;         // tap; SHIFT_RPM_HOLD_STEP is used while holding
+
+const int SHIFT_ALERT_HYSTERESIS = 200;            // RPM below shiftRpm before the alert clears
+const unsigned long SHIFT_ALERT_RPM_STALE_MS = 1500;
+bool shiftAlertActive = false;
+bool shiftAlertDrawn = false;
+int shiftAlertDrawnScreen = -1;
+int shiftAlertDrawnRpm = -1;
+
+// Live-data redraw pacing (see redrawLiveData). 100 ms = up to 10 updates
+// per second on screen, plenty for the eye; polling can run faster.
+const unsigned long LIVE_REDRAW_MIN_MS = 100;
+unsigned long lastLiveRedrawMs = 0;
+unsigned long lastRpmUpdateMs = 0;
+
+// Non-RPM gauge screens can alternate RPM with their own PID (see
+// screenNeedsRpmInterleave; currently off, the shift alert is only on
+// All-In-One and RPM).
+bool obdRpmInterleaveTurn = false;
 
 // =====================================================
 // Forward Declarations
 // =====================================================
 
 void redrawUI();
+void redrawLiveData();
 void drawRings();
 void drawCurrentScreen();
 
@@ -522,16 +759,13 @@ void showThrottleGauge();
 void showIntakeAirGauge();
 void showAirflowGauge();
 void showMpgGauge();
-void showChronographGauge();
 void showTpmsGauge();
+void showFuelGauge();
 void showBleMenu();
 void showShiftSettings();
 
 void nextGauge();
 void previousGauge();
-
-void nextRingColor();
-void previousRingColor();
 
 void setupTouch();
 void handleTouch();
@@ -544,19 +778,11 @@ void triggerLongPressTarget();
 
 void handleRepeatButtonHold();
 void adjustSelectedShiftRpm(int amount);
-void setupChronographButtons();
-void handleChronographButtons();
+void setupHardwareButtons();
+void handleHardwareButtons();
 void toggleDisplayRotation();
 void applyDisplayRotation();
 void saveDisplayRotationSettings();
-void toggleChronograph();
-void resetChronograph();
-void updateChronograph();
-unsigned long getChronographElapsedMs();
-const char *getChronographModeText();
-const char *getChronographStatusText();
-void nextChronographMode();
-void previousChronographMode();
 float getLiveSpeedMph();
 float getCurrentMpgEstimate(bool &hasMpg);
 bool calculateAverageMpg(float &mpgOut);
@@ -571,29 +797,42 @@ void saveMpgUnitSettings();
 void saveAirflowUnitSettings();
 void saveCoolantUnitSettings();
 void saveIntakeAirUnitSettings();
+void saveFuelLevelUnitSettings();
+void saveBatteryTypeSettings();
+void showBatterySetup();
 void saveTpmsUnitSettings();
 void loadShiftLightSettings();
 void saveShiftLightSettings();
 
 void openBleMenu();
-void goBackToLastGauge();
-void drawBluetoothIcon();
-void drawGearIcon();
+void openSettings();
+void showSettings();
+void showScreensSetup();
+void applyDemoValues();
+void setDemoMode(bool on);
+int demoTempValue(int unitMode);
+void clearLiveData();
+void showUnitsSetup();
+void cycleUnitsItem(int item);
+const char *getUnitsItemName(int item);
+const char *getUnitsItemValue(int item);
+void saveScreenSettings();
+int gaugeOrderIndex(int screen);
+bool isScreenShown(int screen);
+int firstShownScreen();
+int stepRotation(int fromScreen, int direction);
+void enterRotationScreen(int screen);
 void drawAllInOneThrottleBars(int percent, bool hasData, uint32_t activeColor);
 void drawAllInOneDivider();
 void drawCoolantIcon(uint32_t iconColor);
 void drawIntakeAirIcon(uint32_t iconColor);
 void drawAirflowIcon(uint32_t iconColor);
-void drawChronoDial(uint32_t mainColor, uint32_t highlightColor);
-void drawChronoSubdialNumber(int cx, int cy, const char *text, float angleDeg, int radius, uint32_t color);
-void drawChronoSubdial(int cx, int cy, int radius, const char *topText, const char *rightLowerText, const char *leftLowerText, uint32_t color, float handAngleDeg);
-void drawChronoHand(float angleDeg, int length, uint32_t color, int width);
 void drawTpmsTire(int x, int y, const char *cornerLabel, float psi, bool hasData, uint32_t color);
 uint32_t getTpmsColor(float psi, bool hasData);
 uint32_t getTpmsStatusLineColor(float psi, bool hasData);
 void saveTpmsUnitSettings();
 void drawThrottleSegments(int percent, bool hasData, uint32_t activeColor);
-void drawBootAnimation();
+void showSplashScreen();
 void showBootReconnectStatus(const char *statusText, uint32_t statusColor);
 void runBootAutoReconnect();
 
@@ -631,6 +870,10 @@ void onObdNotify(BLERemoteCharacteristic *characteristic, uint8_t *data, size_t 
 void clearObdRxBuffer();
 bool sendObdCommandRaw(const String &command);
 String sendObdCommand(const String &command, unsigned long timeoutMs = 350);
+void recordObdLatency(bool gotPrompt, unsigned long elapsedMs);
+void resetObdLatency();
+void drawObdLatencyLabel();
+void saveObdLatencySettings();
 bool initializeObdAdapter();
 String getCurrentGaugeObdCommand();
 unsigned long getCurrentGaugePollInterval(const String &command);
@@ -759,12 +1002,8 @@ void pollTpmsDebug()
     }
   }
 
-  if (touchActive || pendingTouchRelease ||
-      (now - lastUserTouchActivityTime < OBD_TOUCH_PAUSE_TIME))
-  {
-    return;
-  }
-
+  // Runs on core 0 (obdPollTask), so no touch pause is needed: the UI keeps
+  // running on core 1 while this waits for the adapter.
   if (now - lastTpmsDebugPollTime < TPMS_DEBUG_POLL_INTERVAL)
   {
     return;
@@ -816,11 +1055,171 @@ void pollTpmsDebug()
     tpmsDebugStep = 0;
   }
 
-  redrawUI();
+  obdLiveDataChanged = true;   // loop() redraws on core 1
+}
+
+// Removes spaces, line breaks and the ">" prompt; upper case.
+String cleanFuelResponse(const String &response)
+{
+  String clean = response;
+  clean.toUpperCase();
+  clean.replace("\r", "");
+  clean.replace("\n", "");
+  clean.replace(">", "");
+  clean.replace(" ", "");
+  return clean;
+}
+
+bool setFuelLiters(float liters)
+{
+  // Allow a little over the nominal size (filler neck), reject garbage.
+  if (liters < 0.0f || liters > FUEL_TANK_LITERS * 1.3f)
+  {
+    Serial.print("[FUEL] Value outside expected range: ");
+    Serial.print(liters, 1);
+    Serial.println(" L");
+    return false;
+  }
+
+  liveFuelLiters = liters;
+  hasLiveFuel = true;
+  lastFuelUpdateMs = millis();
+  return true;
+}
+
+// Mazda 22 61B1 reply: 62 61 B1 <liters> ...
+bool parseFuel61B1Response(const String &response)
+{
+  String clean = cleanFuelResponse(response);
+  int idx = clean.indexOf("6261B1");
+
+  if (idx < 0 || (int)clean.length() < idx + 8)
+  {
+    return false;
+  }
+
+  int raw = hexByteToInt(clean.substring(idx + 6, idx + 8));
+
+  if (raw < 0 || raw > 255)
+  {
+    return false;
+  }
+
+  Serial.print("[FUEL] 61B1 raw=");
+  Serial.print(raw);
+  Serial.print(" -> ");
+  Serial.print(raw * FUEL_61B1_LITERS_PER_COUNT, 1);
+  Serial.println(" L");
+
+  return setFuelLiters(raw * FUEL_61B1_LITERS_PER_COUNT);
+}
+
+// Standard 01 2F reply: 41 2F <A>, level % = 100 * A / 255.
+bool parseFuelPercentResponse(const String &response)
+{
+  String clean = cleanFuelResponse(response);
+  int idx = clean.indexOf("412F");
+
+  if (idx < 0 || (int)clean.length() < idx + 6)
+  {
+    return false;
+  }
+
+  int A = hexByteToInt(clean.substring(idx + 4, idx + 6));
+
+  if (A < 0 || A > 255)
+  {
+    return false;
+  }
+
+  float percent = A * 100.0f / 255.0f;
+
+  Serial.print("[FUEL] 012F A=");
+  Serial.print(A);
+  Serial.print(" -> ");
+  Serial.print(percent, 1);
+  Serial.println(" %");
+
+  return setFuelLiters(percent * FUEL_TANK_LITERS / 100.0f);
+}
+
+// Core 0 (obdPollTask). Only while the fuel screen is shown: reads the level
+// right away, then every FUEL_POLL_INTERVAL (FUEL_RETRY_INTERVAL after a
+// failure). A Mazda read switches to header 0x720 and straight back to 7DF,
+// so the speed / MAF / RPM polling in between (pollObdLiveData) keeps the
+// normal header, and leaving the screen needs no cleanup.
+void pollFuelLevel()
+{
+  if (!bleConnected || !obdReady || !obdInitDone || obdCharacteristic == nullptr ||
+      currentScreen != SCREEN_FUEL)
+  {
+    fuelScreenActive = false;
+    fuelUseStandardPid = false;   // try the Mazda PID again next time
+    fuel61B1Failures = 0;
+    return;
+  }
+
+  unsigned long now = millis();
+  bool readNow = false;
+
+  if (!fuelScreenActive)
+  {
+    fuelScreenActive = true;
+    readNow = true;               // first read as soon as the screen opens
+  }
+
+  if (hasLiveFuel && lastFuelUpdateMs > 0 && now - lastFuelUpdateMs > FUEL_STALE_TIME)
+  {
+    hasLiveFuel = false;
+    obdLiveDataChanged = true;
+  }
+
+  unsigned long interval = fuelLastReadOk ? FUEL_POLL_INTERVAL : FUEL_RETRY_INTERVAL;
+
+  if (!readNow && now - lastFuelPollTime < interval)
+  {
+    return;
+  }
+
+  lastFuelPollTime = now;
+
+  bool ok = false;
+
+  if (!fuelUseStandardPid)
+  {
+    sendObdCommand("AT SH 720", 700);
+    String response = sendObdCommand("2261B1", 900);
+    sendObdCommand("AT SH 7DF", 350);   // back to the normal header right away
+
+    Serial.print("[FUEL] 2261B1 -> ");
+    Serial.println(response);
+
+    ok = parseFuel61B1Response(response);
+
+    if (ok)
+    {
+      fuel61B1Failures = 0;
+    }
+    else if (++fuel61B1Failures >= FUEL_61B1_MAX_FAILURES)
+    {
+      Serial.println("[FUEL] 22 61B1 not answering, switching to standard PID 012F");
+      fuelUseStandardPid = true;
+    }
+  }
+  else
+  {
+    String response = sendObdCommand("012F", 350);
+    ok = parseFuelPercentResponse(response);
+  }
+
+  fuelLastReadOk = ok;
+  obdLiveDataChanged = true;   // loop() redraws on core 1
 }
 
 void pollObdLiveData();
-void parseObdResponse(const String &command, const String &response);
+bool parseObdResponse(const String &command, const String &response);
+void parseObdResponseRaw(const String &command, const String &response);
+void resetObdValueHold();
 void parseBatteryVoltage(const String &response);
 void parseControlModuleVoltage(const String &response);
 void parseRpm(const String &response);
@@ -883,7 +1282,7 @@ lv_obj_t *createCircleButtonCustom(
 
 int wrapRingColor(int colorMode);
 int getCurrentRingColor();
-void setCurrentRingColor(int colorMode);
+void applyRingColorForScreen(int screen, int colorMode);
 
 uint32_t getRingGlowColor(int mode);
 uint32_t getRingMainColor(int mode);
@@ -893,6 +1292,22 @@ uint32_t getRingInnerColor(int mode);
 // =====================================================
 // LVGL Flush
 // =====================================================
+
+// The CO5300 can only write windows that start on an even column/row and
+// span an even number of pixels. Odd-aligned partial updates land shifted
+// and leave garbled glyph fragments, so round every invalidated area out to
+// even bounds before LVGL renders it. (Full-screen redraws are always
+// aligned, which is why this only showed once pages redrew partially.)
+// The 180-degree flip in my_disp_flush keeps the alignment: 465 - odd x2 is even.
+void roundInvalidArea(lv_event_t *e)
+{
+  lv_area_t *area = (lv_area_t *)lv_event_get_param(e);
+
+  area->x1 &= ~1;   // start down to even
+  area->y1 &= ~1;
+  area->x2 |= 1;    // end up to odd, so the width/height is even
+  area->y2 |= 1;
+}
 
 void my_disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
@@ -960,11 +1375,24 @@ bool isInRect(int touchX, int touchY, int x, int y, int w, int h)
          touchY <= y + h;
 }
 
+// Deletes the children one by one instead of lv_obj_clean(), which
+// invalidates the whole (full-screen) layer first. This way only the areas
+// the old and new objects cover get re-rendered. (LVGL still falls back to a
+// full-screen redraw when a page has more than ~32 separate objects, e.g.
+// the shift-light dots.)
 void clearLayer(lv_obj_t *layer)
 {
-  if (layer != nullptr)
+  if (layer == nullptr)
   {
-    lv_obj_clean(layer);
+    return;
+  }
+
+  uint32_t count = lv_obj_get_child_count(layer);
+
+  while (count > 0)
+  {
+    count--;
+    lv_obj_delete(lv_obj_get_child(layer, (int32_t)count));
   }
 }
 
@@ -1256,143 +1684,16 @@ lv_obj_t *createDot(
   return dot;
 }
 
-void createChronoLine(int x1, int y1, int x2, int y2, uint32_t color, int width, lv_opa_t opacity)
-{
-  if (chronoLinePointIndex >= 120)
-  {
-    return;
-  }
-
-  int i = chronoLinePointIndex++;
-  chronoLinePoints[i][0].x = 233 + x1;
-  chronoLinePoints[i][0].y = 233 + y1;
-  chronoLinePoints[i][1].x = 233 + x2;
-  chronoLinePoints[i][1].y = 233 + y2;
-
-  lv_obj_t *line = lv_line_create(contentLayer);
-  lv_obj_set_size(line, LCD_WIDTH, LCD_HEIGHT);
-  lv_obj_center(line);
-  lv_line_set_points(line, chronoLinePoints[i], 2);
-  lv_obj_set_style_line_color(line, lv_color_hex(color), LV_PART_MAIN);
-  lv_obj_set_style_line_width(line, width, LV_PART_MAIN);
-  lv_obj_set_style_line_opa(line, opacity, LV_PART_MAIN);
-  lv_obj_set_style_line_rounded(line, true, LV_PART_MAIN);
-  lv_obj_clear_flag(line, LV_OBJ_FLAG_SCROLLABLE);
-}
-
-void createChronoTick(float angleDeg, int innerRadius, int outerRadius, uint32_t color, int width, lv_opa_t opacity)
-{
-  float rad = (angleDeg - 90.0) * DEG_TO_RAD;
-  int x1 = (int)(cos(rad) * innerRadius);
-  int y1 = (int)(sin(rad) * innerRadius);
-  int x2 = (int)(cos(rad) * outerRadius);
-  int y2 = (int)(sin(rad) * outerRadius);
-
-  createChronoLine(x1, y1, x2, y2, color, width, opacity);
-}
-
-void createChronoLabel(const char *text, const lv_font_t *font, uint32_t color, float angleDeg, int radius)
-{
-  float rad = (angleDeg - 90.0) * DEG_TO_RAD;
-  int x = (int)(cos(rad) * radius);
-  int y = (int)(sin(rad) * radius);
-  createLabel(contentLayer, text, font, color, x, y);
-}
-
-float getTachymetreAngle(int value)
-{
-  // Tachymetre scale is not evenly spaced.
-  // value = 3600 / seconds, so seconds = 3600 / value.
-  // On a 60-second dial, each second is 6 degrees.
-  float seconds = 3600.0 / (float)value;
-  float angle = seconds * 6.0;
-
-  while (angle >= 360.0) angle -= 360.0;
-  while (angle < 0.0) angle += 360.0;
-
-  return angle;
-}
-
-void createTachymetreLabel(const char *text, int value, const lv_font_t *font, uint32_t color, int radius)
-{
-  createChronoLabel(text, font, color, getTachymetreAngle(value), radius);
-}
-
-void createTachymetreMarker(int value, int innerRadius, int outerRadius, uint32_t color, int width, lv_opa_t opacity)
-{
-  createChronoTick(getTachymetreAngle(value), innerRadius, outerRadius, color, width, opacity);
-}
-
 // =====================================================
 // Bluetooth / Gear Icons
 // =====================================================
 
 void openBleMenu()
 {
-  if (currentScreen == SCREEN_BATTERY ||
-      currentScreen == SCREEN_ALL_IN_ONE ||
-      currentScreen == SCREEN_RPM ||
-      currentScreen == SCREEN_SPEED ||
-      currentScreen == SCREEN_COOLANT ||
-      currentScreen == SCREEN_THROTTLE ||
-      currentScreen == SCREEN_INTAKE_AIR ||
-      currentScreen == SCREEN_AIRFLOW ||
-      currentScreen == SCREEN_MPG ||
-      currentScreen == SCREEN_CHRONO ||
-      currentScreen == SCREEN_TPMS)
-  {
-    lastGaugeScreen = currentScreen;
-  }
-
+  bleMenuState = BLE_MENU_MAIN;
+  bleStatusText = bleConnected ? "CONNECTED" : "READY";
   currentScreen = SCREEN_BLE_MENU;
   redrawUI();
-}
-
-void goBackToLastGauge()
-{
-  if (lastGaugeScreen != SCREEN_BATTERY &&
-      lastGaugeScreen != SCREEN_ALL_IN_ONE &&
-      lastGaugeScreen != SCREEN_RPM &&
-      lastGaugeScreen != SCREEN_SPEED &&
-      lastGaugeScreen != SCREEN_COOLANT &&
-      lastGaugeScreen != SCREEN_THROTTLE &&
-      lastGaugeScreen != SCREEN_INTAKE_AIR &&
-      lastGaugeScreen != SCREEN_AIRFLOW &&
-      lastGaugeScreen != SCREEN_MPG &&
-      lastGaugeScreen != SCREEN_CHRONO &&
-      lastGaugeScreen != SCREEN_TPMS)
-  {
-    lastGaugeScreen = SCREEN_BATTERY;
-  }
-
-  currentScreen = lastGaugeScreen;
-  redrawUI();
-}
-
-void drawBluetoothIcon()
-{
-  uint32_t iconColor = bleConnected ? 0x0095FF : 0x7A7A7A;
-
-  lv_obj_t *btLabel = lv_label_create(contentLayer);
-
-  lv_label_set_text(btLabel, LV_SYMBOL_BLUETOOTH);
-  lv_obj_set_style_text_color(btLabel, lv_color_hex(iconColor), LV_PART_MAIN);
-  lv_obj_set_style_text_font(btLabel, &lv_font_montserrat_40, LV_PART_MAIN);
-
-  lv_obj_align(btLabel, LV_ALIGN_CENTER, 0, 170);
-}
-
-void drawGearIcon()
-{
-  uint32_t iconColor = getRingHighlightColor(getCurrentRingColor());
-
-  lv_obj_t *gearLabel = lv_label_create(contentLayer);
-
-  lv_label_set_text(gearLabel, LV_SYMBOL_SETTINGS);
-  lv_obj_set_style_text_color(gearLabel, lv_color_hex(iconColor), LV_PART_MAIN);
-  lv_obj_set_style_text_font(gearLabel, &lv_font_montserrat_40, LV_PART_MAIN);
-
-  lv_obj_align(gearLabel, LV_ALIGN_CENTER, 0, 75);
 }
 
 void drawCoolantIcon(uint32_t iconColor)
@@ -1401,8 +1702,8 @@ void drawCoolantIcon(uint32_t iconColor)
   // Uses LVGL shapes instead of emoji so it renders consistently.
 
   const int stemX = 0;
-  const int stemY = 66;
-  const int bulbY = 100;
+  const int stemY = 96;   // +30 px lower than the original 66
+  const int bulbY = 130;  // +30 px lower than the original 100
 
   // Soft glow behind the thermometer bulb.
   createDot(contentLayer, stemX, bulbY, 38, iconColor, LV_OPA_20);
@@ -1417,12 +1718,12 @@ void drawCoolantIcon(uint32_t iconColor)
   createSolidRect(contentLayer, 17, 4, stemX + 14, stemY + 8, iconColor, LV_OPA_COVER, 2);
 
   // Coolant wave lines below the bulb.
-  createSolidRect(contentLayer, 20, 4, -24, 123, iconColor, LV_OPA_COVER, 2);
-  createSolidRect(contentLayer, 24, 4, 0, 123, iconColor, LV_OPA_COVER, 2);
-  createSolidRect(contentLayer, 20, 4, 24, 123, iconColor, LV_OPA_COVER, 2);
+  createSolidRect(contentLayer, 20, 4, -24, 153, iconColor, LV_OPA_COVER, 2);
+  createSolidRect(contentLayer, 24, 4, 0, 153, iconColor, LV_OPA_COVER, 2);
+  createSolidRect(contentLayer, 20, 4, 24, 153, iconColor, LV_OPA_COVER, 2);
 
-  createSolidRect(contentLayer, 20, 4, -14, 134, iconColor, LV_OPA_80, 2);
-  createSolidRect(contentLayer, 24, 4, 10, 134, iconColor, LV_OPA_80, 2);
+  createSolidRect(contentLayer, 20, 4, -14, 164, iconColor, LV_OPA_80, 2);
+  createSolidRect(contentLayer, 24, 4, 10, 164, iconColor, LV_OPA_80, 2);
 }
 
 void drawIntakeAirIcon(uint32_t iconColor)
@@ -1430,7 +1731,7 @@ void drawIntakeAirIcon(uint32_t iconColor)
   // Simple intake-air icon drawn with LVGL shapes:
   // filter box on the left, airflow lines and dots moving right.
 
-  const int iconY = 82;
+  const int iconY = 102;  // +20 px lower
 
   // Soft glow behind the intake icon.
   createDot(contentLayer, 0, iconY, 96, iconColor, LV_OPA_10);
@@ -1473,6 +1774,12 @@ void drawIntakeAirIcon(uint32_t iconColor)
 
 int wrapRingColor(int colorMode)
 {
+  // Custom slider colors are kept as they are.
+  if (isCustomRing(colorMode))
+  {
+    return colorMode;
+  }
+
   if (colorMode < 0)
   {
     return RING_COLOR_COUNT - 1;
@@ -1486,222 +1793,123 @@ int wrapRingColor(int colorMode)
   return colorMode;
 }
 
-int getCurrentRingColor()
+// Which gauge's ring color a screen uses. Non-gauge screens borrow one:
+// shift setup uses RPM, the BLE menu uses the last gauge, and SCREENS and
+// its RING page use the gauge being edited (so the ring previews it).
+int ringColorScreenFor(int screen)
 {
-  if (currentScreen == SCREEN_BATTERY)
+  if (screen == SCREEN_SHIFT_SETTINGS) return SCREEN_RPM;
+  if (screen == SCREEN_BLE_MENU) return lastGaugeScreen;
+  if (screen == SCREEN_SCREENS_SETUP || screen == SCREEN_RING_SETUP)
   {
-    return batteryRingColor;
+    return GAUGE_ORDER[screensEditIndex];
   }
-
-  if (currentScreen == SCREEN_ALL_IN_ONE)
-  {
-    return allInOneRingColor;
-  }
-
-  if (currentScreen == SCREEN_RPM || currentScreen == SCREEN_SHIFT_SETTINGS)
-  {
-    return rpmRingColor;
-  }
-
-  if (currentScreen == SCREEN_SPEED)
-  {
-    return speedRingColor;
-  }
-
-  if (currentScreen == SCREEN_COOLANT)
-  {
-    return coolantRingColor;
-  }
-
-  if (currentScreen == SCREEN_THROTTLE)
-  {
-    return throttleRingColor;
-  }
-
-  if (currentScreen == SCREEN_INTAKE_AIR)
-  {
-    return intakeAirRingColor;
-  }
-
-  if (currentScreen == SCREEN_AIRFLOW)
-  {
-    return airflowRingColor;
-  }
-
-  if (currentScreen == SCREEN_MPG)
-  {
-    return mpgRingColor;
-  }
-
-  if (currentScreen == SCREEN_CHRONO)
-  {
-    return chronoRingColor;
-  }
-
-  if (currentScreen == SCREEN_TPMS)
-  {
-    return tpmsRingColor;
-  }
-
-  if (currentScreen == SCREEN_BLE_MENU)
-  {
-    if (lastGaugeScreen == SCREEN_ALL_IN_ONE)
-    {
-      return allInOneRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_RPM)
-    {
-      return rpmRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_SPEED)
-    {
-      return speedRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_COOLANT)
-    {
-      return coolantRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_THROTTLE)
-    {
-      return throttleRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_INTAKE_AIR)
-    {
-      return intakeAirRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_AIRFLOW)
-    {
-      return airflowRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_MPG)
-    {
-      return mpgRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_CHRONO)
-    {
-      return chronoRingColor;
-    }
-
-    if (lastGaugeScreen == SCREEN_TPMS)
-    {
-      return tpmsRingColor;
-    }
-
-    return batteryRingColor;
-  }
-
-  return batteryRingColor;
+  return screen;
 }
 
-void setCurrentRingColor(int colorMode)
+int getRingColorForScreen(int screen)
+{
+  int gaugeIndex = gaugeOrderIndex(screen);
+  if (gaugeIndex >= 0 && (ringOffMask & (1UL << gaugeIndex)))
+  {
+    return RING_OFF;
+  }
+
+  switch (screen)
+  {
+    case SCREEN_ALL_IN_ONE: return allInOneRingColor;
+    case SCREEN_RPM:        return rpmRingColor;
+    case SCREEN_SPEED:      return speedRingColor;
+    case SCREEN_COOLANT:    return coolantRingColor;
+    case SCREEN_THROTTLE:   return throttleRingColor;
+    case SCREEN_INTAKE_AIR: return intakeAirRingColor;
+    case SCREEN_AIRFLOW:    return airflowRingColor;
+    case SCREEN_MPG:        return mpgRingColor;
+    case SCREEN_TPMS:       return tpmsRingColor;
+    case SCREEN_FUEL:       return fuelRingColor;
+    default:                return batteryRingColor;
+  }
+}
+
+// Changes a gauge's ring color in memory only. The RING page uses this for
+// its live preview and saves once, on OK.
+void applyRingColorForScreen(int screen, int colorMode)
 {
   colorMode = wrapRingColor(colorMode);
 
-  if (currentScreen == SCREEN_BATTERY)
+  switch (screen)
   {
-    batteryRingColor = colorMode;
+    case SCREEN_ALL_IN_ONE: allInOneRingColor = colorMode;  break;
+    case SCREEN_RPM:        rpmRingColor = colorMode;       break;
+    case SCREEN_SPEED:      speedRingColor = colorMode;     break;
+    case SCREEN_COOLANT:    coolantRingColor = colorMode;   break;
+    case SCREEN_THROTTLE:   throttleRingColor = colorMode;  break;
+    case SCREEN_INTAKE_AIR: intakeAirRingColor = colorMode; break;
+    case SCREEN_AIRFLOW:    airflowRingColor = colorMode;   break;
+    case SCREEN_MPG:        mpgRingColor = colorMode;       break;
+    case SCREEN_TPMS:       tpmsRingColor = colorMode;      break;
+    case SCREEN_FUEL:       fuelRingColor = colorMode;      break;
+    default:                batteryRingColor = colorMode;   break;
   }
-  else if (currentScreen == SCREEN_ALL_IN_ONE)
-  {
-    allInOneRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_RPM || currentScreen == SCREEN_SHIFT_SETTINGS)
-  {
-    rpmRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_SPEED)
-  {
-    speedRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_COOLANT)
-  {
-    coolantRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_THROTTLE)
-  {
-    throttleRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_INTAKE_AIR)
-  {
-    intakeAirRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_AIRFLOW)
-  {
-    airflowRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_MPG)
-  {
-    mpgRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_CHRONO)
-  {
-    chronoRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_TPMS)
-  {
-    tpmsRingColor = colorMode;
-  }
-  else if (currentScreen == SCREEN_BLE_MENU)
-  {
-    if (lastGaugeScreen == SCREEN_ALL_IN_ONE)
-    {
-      allInOneRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_RPM)
-    {
-      rpmRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_SPEED)
-    {
-      speedRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_COOLANT)
-    {
-      coolantRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_THROTTLE)
-    {
-      throttleRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_INTAKE_AIR)
-    {
-      intakeAirRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_AIRFLOW)
-    {
-      airflowRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_MPG)
-    {
-      mpgRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_CHRONO)
-    {
-      chronoRingColor = colorMode;
-    }
-    else if (lastGaugeScreen == SCREEN_TPMS)
-    {
-      tpmsRingColor = colorMode;
-    }
-    else
-    {
-      batteryRingColor = colorMode;
-    }
-  }
-
-  saveRingSettings();
 }
 
+int getCurrentRingColor()
+{
+  return getRingColorForScreen(ringColorScreenFor(currentScreen));
+}
+
+// Fully saturated, full brightness color for a hue (0..359) as 0xRRGGBB.
+uint32_t hueToRgb(int hue)
+{
+  hue = ((hue % 360) + 360) % 360;
+
+  int sector = hue / 60;
+  int f = (hue % 60) * 255 / 60;   // 0..255 ramp within the sector
+  int up = f;
+  int down = 255 - f;
+  int r, g, b;
+
+  switch (sector)
+  {
+    case 0:  r = 255;  g = up;   b = 0;    break;   // red -> yellow
+    case 1:  r = down; g = 255;  b = 0;    break;   // yellow -> green
+    case 2:  r = 0;    g = 255;  b = up;   break;   // green -> cyan
+    case 3:  r = 0;    g = down; b = 255;  break;   // cyan -> blue
+    case 4:  r = up;   g = 0;    b = 255;  break;   // blue -> magenta
+    default: r = 255;  g = 0;    b = down; break;   // magenta -> red
+  }
+
+  return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+// Each channel scaled by percent (0..100): darker shades.
+uint32_t scaleRgb(uint32_t color, int percent)
+{
+  uint32_t r = ((color >> 16) & 0xFF) * percent / 100;
+  uint32_t g = ((color >> 8) & 0xFF) * percent / 100;
+  uint32_t b = (color & 0xFF) * percent / 100;
+  return (r << 16) | (g << 8) | b;
+}
+
+// Each channel moved percent (0..100) of the way to white: lighter shades.
+uint32_t tintRgb(uint32_t color, int percent)
+{
+  uint32_t r = (color >> 16) & 0xFF;
+  uint32_t g = (color >> 8) & 0xFF;
+  uint32_t b = color & 0xFF;
+  r += (255 - r) * percent / 100;
+  g += (255 - g) * percent / 100;
+  b += (255 - b) * percent / 100;
+  return (r << 16) | (g << 8) | b;
+}
+
+// Custom colors use the same proportions as the hand-tuned presets:
+// glow ~25% (red 0x400000), highlight ~55% toward white (red 0xFF8888),
+// inner ~55% (red 0x990000, green 0x008800).
 uint32_t getRingGlowColor(int mode)
 {
+  if (isCustomRing(mode)) return scaleRgb(hueToRgb(customRingHue(mode)), 25);
+
   switch (wrapRingColor(mode))
   {
     case RING_BLUE:      return 0x001040;
@@ -1719,6 +1927,8 @@ uint32_t getRingGlowColor(int mode)
 
 uint32_t getRingMainColor(int mode)
 {
+  if (isCustomRing(mode)) return hueToRgb(customRingHue(mode));
+
   switch (wrapRingColor(mode))
   {
     case RING_BLUE:      return 0x0095FF;
@@ -1728,7 +1938,7 @@ uint32_t getRingMainColor(int mode)
     case RING_PURPLE:    return 0x8000FF;
     case RING_MAGENTA:   return 0xFF00FF;
     case RING_SYNTHWAVE: return 0xFF00FF;
-    case RING_OFF:       return 0x000000;
+    case RING_OFF:       return 0xB0B0B0;   // ring is hidden, but buttons/labels still use this color
     case RING_CYAN:
     default:             return 0x00FFFF;
   }
@@ -1736,6 +1946,8 @@ uint32_t getRingMainColor(int mode)
 
 uint32_t getRingHighlightColor(int mode)
 {
+  if (isCustomRing(mode)) return tintRgb(hueToRgb(customRingHue(mode)), 55);
+
   switch (wrapRingColor(mode))
   {
     case RING_BLUE:      return 0xAAFFFF;
@@ -1753,6 +1965,8 @@ uint32_t getRingHighlightColor(int mode)
 
 uint32_t getRingInnerColor(int mode)
 {
+  if (isCustomRing(mode)) return scaleRgb(hueToRgb(customRingHue(mode)), 55);
+
   switch (wrapRingColor(mode))
   {
     case RING_BLUE:      return 0x0033FF;
@@ -1762,7 +1976,7 @@ uint32_t getRingInnerColor(int mode)
     case RING_PURPLE:    return 0x400088;
     case RING_MAGENTA:   return 0x880088;
     case RING_SYNTHWAVE: return 0x8000FF;
-    case RING_OFF:       return 0x000000;
+    case RING_OFF:       return 0x707070;   // ring is hidden, but buttons/labels still use this color
     case RING_CYAN:
     default:             return 0x0095FF;
   }
@@ -1779,7 +1993,9 @@ void drawRings()
   int mode = getCurrentRingColor();
 
   // No color / ring-off mode keeps the screen clean with no outer light ring.
-  if (mode == RING_OFF)
+  // The main Settings page never has a ring: its 3 rows of buttons use the
+  // space up to the screen edge.
+  if (mode == RING_OFF || currentScreen == SCREEN_SETTINGS)
   {
     return;
   }
@@ -1805,75 +2021,158 @@ void drawRings()
 // Shift Lights
 // =====================================================
 
-uint32_t getShiftLightColor(int index)
+#define SHIFT_ARC_TOP  0   // 22 dots across the top half (All-In-One, shift setup)
+#define SHIFT_ARC_WIDE 1   // 32 dots over 270 degrees, down past the middle (RPM screen)
+
+// Color of a mirrored dot pair. pair 0 is the outermost pair (first to light).
+// Smooth gradient: green -> yellow (red rises) -> red (green falls).
+// The last pair is pure red, leading into the full-screen red shift alert.
+uint32_t getShiftLightColor(int pair, int pairCount)
 {
-  if (index <= 3 || index >= 18) return 0x00FF00;
-  if ((index >= 4 && index <= 6) || (index >= 15 && index <= 17)) return 0xFFFF00;
-  if ((index >= 7 && index <= 8) || (index >= 13 && index <= 14)) return 0xFF0000;
-  return 0x0095FF;
-}
+  float t = pairCount > 1 ? (float)pair / (pairCount - 1) : 1.0f;   // 0..1
 
-bool isShiftLightLit(int index, int rpm)
-{
-  if ((index == 0 || index == 21) && rpm >= shiftLightRpm[0]) return true;
-  if ((index == 1 || index == 20) && rpm >= shiftLightRpm[1]) return true;
-  if ((index == 2 || index == 19) && rpm >= shiftLightRpm[2]) return true;
-  if ((index == 3 || index == 18) && rpm >= shiftLightRpm[3]) return true;
+  uint8_t r, g;
 
-  if ((index == 4 || index == 17) && rpm >= shiftLightRpm[4]) return true;
-  if ((index == 5 || index == 16) && rpm >= shiftLightRpm[5]) return true;
-  if ((index == 6 || index == 15) && rpm >= shiftLightRpm[6]) return true;
-
-  if ((index == 7 || index == 14) && rpm >= shiftLightRpm[7]) return true;
-  if ((index == 8 || index == 13) && rpm >= shiftLightRpm[8]) return true;
-
-  // Step 9 / final blue shift lights.
-  // In shift setup they stay solid so the outer blue circles are visible.
-  // On the RPM screen they flash at 4 flashes per second.
-  if (rpm >= shiftLightRpm[9] && index >= 9 && index <= 12)
+  if (t < 0.5f)
   {
-    if (currentScreen == SCREEN_SHIFT_SETTINGS)
-    {
-      return true;
-    }
-
-    bool flashOn = ((millis() / 125) % 2) == 0;
-    return flashOn;
+    r = (uint8_t)(255.0f * t * 2.0f + 0.5f);
+    g = 255;
+  }
+  else
+  {
+    r = 255;
+    g = (uint8_t)(255.0f * (1.0f - t) * 2.0f + 0.5f);
   }
 
-  return false;
+  return ((uint32_t)r << 16) | ((uint32_t)g << 8);
+}
+
+// RPM at which a pair lights. Pairs are spread evenly from the lights-start
+// RPM up to the shift RPM; the last pair lights one step before the shift
+// point, and at the shift point itself the whole screen turns red.
+int getShiftLightThreshold(int pair, int pairCount)
+{
+  return shiftLightStartRpm + (int)((long)(shiftRpm - shiftLightStartRpm) * pair / pairCount);
 }
 
 
-void drawShiftLights(int rpm, bool showLights)
+// Full-screen layouts: a gauge whose ring color is OFF has no ring, so the
+// gauges that support it (All-In-One, RPM) spread out toward the screen edge.
+bool useFullScreenLayout()
 {
-  const int DOT_COUNT = 22;
-  const float START_DEG = 180.0;
-  const float END_DEG = 360.0;
-  const float RADIUS = 188.0;
+  return getCurrentRingColor() == RING_OFF;
+}
 
-  for (int i = 0; i < DOT_COUNT; i++)
+// Full-screen shift-light arc. Glow edge = 212 + 15.5 = 227.5, leaving ~5 px
+// to the edge of the 466 px (radius 233) screen. Lower EDGE_DOT_RADIUS if the
+// enclosure covers the outer edge of the glass.
+const float EDGE_DOT_RADIUS = 212.0f;
+
+void drawShiftLights(int rpm, bool showLights, int arcStyle)
+{
+  const bool wide = arcStyle == SHIFT_ARC_WIDE;
+  const bool edge = wide && useFullScreenLayout();
+  const int dotCount = wide ? 32 : 22;
+  const float startDeg = wide ? 135.0f : 180.0f;   // 135 = 45 degrees below the middle, left side
+  const float endDeg = wide ? 405.0f : 360.0f;
+  // RPM screen: dots pushed out toward the ring lines (innermost ring line is
+  // at radius 212-215) and made bigger. Glow edge = 195 + 14 = 209, a ~3 px gap.
+  // Full-screen (no ring): out at the screen edge and as big as the spacing
+  // allows. Centers are ~32 px apart there: 27 px cores leave a ~5 px gap and
+  // the 31 px glows nearly touch, like a continuous light bar.
+  const float RADIUS = edge ? EDGE_DOT_RADIUS : (wide ? 195.0f : 188.0f);
+  const int glowSize = edge ? 31 : (wide ? 28 : 26);
+  const int coreSize = edge ? 27 : (wide ? 22 : 20);
+  const int offSize  = edge ? 25 : (wide ? 20 : 18);
+  const int pairCount = dotCount / 2;
+  const float stepDeg = (endDeg - startDeg) / (dotCount - 1);
+
+  for (int i = 0; i < dotCount; i++)
   {
-    float stepDeg = (END_DEG - START_DEG) / (DOT_COUNT - 1);
-    float deg = START_DEG + i * stepDeg;
-    float rad = deg * 0.01745329252f;
+    float rad = (startDeg + i * stepDeg) * 0.01745329252f;
 
-    int x = (int)(cos(rad) * RADIUS);
-    int y = (int)(sin(rad) * RADIUS);
+    int x = (int)(cosf(rad) * RADIUS);
+    int y = (int)(sinf(rad) * RADIUS);
 
-    uint32_t color = getShiftLightColor(i);
-    bool lit = showLights && isShiftLightLit(i, rpm);
+    // Dots light in mirrored pairs from both ends toward the top center.
+    int pair = min(i, dotCount - 1 - i);
+    uint32_t color = getShiftLightColor(pair, pairCount);
+    bool lit = showLights && rpm >= getShiftLightThreshold(pair, pairCount);
 
+    // Dot centers are ~28 px apart (top arc) / ~30 px apart (RPM arc); the glow
+    // leaves a ~2 px gap so neighbouring dots still read as separate lights.
     if (lit)
     {
-      createDot(contentLayer, x, y, 24, color, LV_OPA_50);
-      createDot(contentLayer, x, y, 16, color, LV_OPA_COVER);
+      createDot(contentLayer, x, y, glowSize, color, LV_OPA_50);
+      createDot(contentLayer, x, y, coreSize, color, LV_OPA_COVER);
     }
     else
     {
-      createDot(contentLayer, x, y, 14, 0x252525, LV_OPA_COVER);
+      createDot(contentLayer, x, y, offSize, 0x252525, LV_OPA_COVER);
     }
   }
+}
+
+
+// =====================================================
+// Shift Alert
+// =====================================================
+//
+// At the shift RPM the All-In-One and RPM screens turn solid white (brightest
+// the AMOLED can show) with only the RPM title and value on it, in red. No
+// ring, no dots. Steady, not blinking, so it reads instantly.
+// It clears once RPM drops SHIFT_ALERT_HYSTERESIS below the shift point, so
+// hovering right at the shift point does not flicker.
+
+void updateShiftAlert()
+{
+  bool rpmFresh = hasLiveRpm && (millis() - lastRpmUpdateMs < SHIFT_ALERT_RPM_STALE_MS);
+
+  if (!rpmFresh)
+  {
+    shiftAlertActive = false;
+  }
+  else if (!shiftAlertActive && liveRpm >= shiftRpm)
+  {
+    shiftAlertActive = true;
+  }
+  else if (shiftAlertActive && liveRpm < shiftRpm - SHIFT_ALERT_HYSTERESIS)
+  {
+    shiftAlertActive = false;
+  }
+}
+
+bool shiftAlertApplies()
+{
+  // Only the screens that show RPM (and the shift-light dots) show the alert.
+  return shiftAlertActive && !demoMode &&
+         (currentScreen == SCREEN_ALL_IN_ONE || currentScreen == SCREEN_RPM);
+}
+
+void showShiftAlert()
+{
+  // Already showing this RPM on this screen: nothing to redraw.
+  if (shiftAlertDrawn && shiftAlertDrawnScreen == currentScreen &&
+      shiftAlertDrawnRpm == liveRpm)
+  {
+    return;
+  }
+
+  clearLayer(ringLayer);
+  clearLayer(contentLayer);
+  createSolidRect(contentLayer, LCD_WIDTH, LCD_HEIGHT, 0, 0, 0xFFFFFF, LV_OPA_COVER, 0);
+
+  // Same title and value layout as the RPM screen (ring off positions,
+  // since the ring is cleared), in red on the white background.
+  char rpmText[16];
+  snprintf(rpmText, sizeof(rpmText), "%d", liveRpm);
+
+  createLabel(contentLayer, "RPM", &Xolonium_pn4D60pt7b, 0xFF0000, 0, -120);
+  createLabel(contentLayer, rpmText, &Xolonium_digits134, 0xFF0000, 0, -10);
+
+  shiftAlertDrawn = true;
+  shiftAlertDrawnScreen = currentScreen;
+  shiftAlertDrawnRpm = liveRpm;
 }
 
 // =====================================================
@@ -1884,28 +2183,40 @@ void drawAllInOneDivider()
 {
   int mode = getCurrentRingColor();
   uint32_t main = getRingMainColor(mode);
+  const bool full = useFullScreenLayout();
 
-  // Separator line between the top RPM/speed area and bottom data area.
-  createSolidRect(contentLayer, 300, 3, 0, 22, main, LV_OPA_80, 2);
+  // Separator line between the top speed area and bottom data area.
+  createSolidRect(contentLayer, full ? 340 : 300, 3, 0, 10, main, LV_OPA_80, 2);
 
   // Bottom vertical split between throttle and intake air.
-  createSolidRect(contentLayer, 3, 120, 0, 82, main, LV_OPA_60, 2);
+  // Shorter than before so it ends above the lowest shift-light dots.
+  // Full-screen: the dots moved out, so it runs down past the bigger values.
+  if (full)
+  {
+    createSolidRect(contentLayer, 3, 110, 0, 74, main, LV_OPA_60, 2);
+  }
+  else
+  {
+    createSolidRect(contentLayer, 3, 90, 0, 64, main, LV_OPA_60, 2);
+  }
 }
 
 void drawAllInOneThrottleBars(int percent, bool hasData, uint32_t activeColor)
 {
   // Larger throttle bar visuals, matching the individual throttle gauge proportions.
+  // Full-screen: 354 px wide (ends ~20 px inside the edge dots) and taller.
+  const bool full = useFullScreenLayout();
   const int segmentCount = 10;
-  const int segmentW = 28;
-  const int segmentH = 14;
-  const int gap = 7;
+  const int segmentW = full ? 30 : 28;
+  const int segmentH = full ? 16 : 14;
+  const int gap = full ? 6 : 7;
   const int totalW = segmentCount * segmentW + (segmentCount - 1) * gap;
 
-  // Center the full bar group underneath the centered MPH number.
+  // Center the full bar group underneath the speed number.
   const int startX = -(totalW / 2) + (segmentW / 2);
 
-  // Align with the first RPM shift-light step horizontal axis.
-  const int barY = 0;
+  // Between the speed number (baseline -35) and the divider (y = 10).
+  const int barY = -12;
 
   int filledSegments = 0;
 
@@ -1954,8 +2265,8 @@ void showAllInOneGauge()
   uint32_t highlight = getRingHighlightColor(mode);
   uint32_t main = getRingMainColor(mode);
 
-  // Use the existing RPM shift-light arc as the visual template.
-  drawShiftLights(liveRpm, hasLiveRpm);
+  // Same 32-dot, 270-degree shift-light arc as the RPM screen.
+  drawShiftLights(liveRpm, hasLiveRpm, SHIFT_ARC_WIDE);
 
   // No "BlueLine One" text here; keep the screen cleaner.
 
@@ -1981,6 +2292,7 @@ void showAllInOneGauge()
 
   if (hasLiveSpeed)
   {
+    if (demoMode) shownSpeed = DEMO_SPEED;
     snprintf(speedText, sizeof(speedText), "%d", shownSpeed);
   }
   else
@@ -1988,30 +2300,71 @@ void showAllInOneGauge()
     snprintf(speedText, sizeof(speedText), "---");
   }
 
-  // Speed number stays centered; MPH/KPH is smaller and offset to the right.
-  createLabel(contentLayer, speedText, &Xolonium_pn4D72pt7b, hasLiveSpeed ? 0xFFFFFF : 0x666666, 0, -66);
-  createLabel(contentLayer, speedUnit, &Xolonium_pn4D24pt7b, highlight, 96, -58);
+  // Big speed number (RPM-screen digits, 74 px tall) with a 32pt MPH/KPH
+  // right after it, sharing its baseline. The number is right-aligned to a
+  // fixed edge so it grows to the left and the unit never moves. A leading
+  // "1" (100-199) still clears the upper-left shift dots.
+  const int speedBaselineY = -35;   // 16 px above the throttle bars (top -19)
+  const int speedRightX = 90;       // right edge of the number
+  const int speedUnitGap = 3;
+
+  lv_obj_t *speedLabel = createLabel(contentLayer, speedText, &Xolonium_digits124,
+                                     hasLiveSpeed ? 0xFFFFFF : 0x666666,
+                                     0, speedBaselineY - 37);
+  // 32pt box is 28 px with the baseline 7 px above its bottom:
+  // center = baseline + 7 - 14.
+  lv_obj_t *unitLabel = createLabel(contentLayer, speedUnit, &Xolonium_pn4D32pt7b,
+                                    highlight, 0, speedBaselineY - 7);
+
+  lv_obj_update_layout(speedLabel);
+  lv_obj_update_layout(unitLabel);
+  int speedW = lv_obj_get_width(speedLabel);
+  int unitW = lv_obj_get_width(unitLabel);
+
+  lv_obj_align(speedLabel, LV_ALIGN_CENTER, speedRightX - speedW / 2, speedBaselineY - 37);
+  lv_obj_align(unitLabel, LV_ALIGN_CENTER, speedRightX + speedUnitGap + unitW / 2,
+               speedBaselineY - 7);
 
   drawAllInOneDivider();
+
+  // Bottom row positions. Full-screen (ring off): the shift dots moved out to
+  // the edge, so the values grow 48pt -> 60pt (digits 34 -> 43 px wide) and
+  // move outward/down. "188" at 60pt is 128 px wide; at x = +-85, y = 95 its
+  // outer bottom corner stays ~12 px clear of the lower edge dots.
+  const bool full = useFullScreenLayout();
+  const int bottomX = full ? 85 : 80;
+  const int bottomLabelY = full ? 38 : 32;
+  const int bottomValueY = full ? 95 : 78;
+  const lv_font_t *bottomValueFont = full ? &Xolonium_pn4D60pt7b : &Xolonium_pn4D48pt7b;
 
   // Bottom left: throttle with % and horizontal bars.
   uint32_t throttleColor = getThrottleColor(liveThrottlePercent, hasLiveThrottle);
 
-  createLabel(contentLayer, "THROTTLE", &Xolonium_pn4D18pt7b, main, -105, 44);
+  // Units live in the small labels so the big values (max 3 digits) stay
+  // narrow enough to clear the lower shift-light dots.
+  createLabel(contentLayer, "TPS %", &Xolonium_pn4D24pt7b, main, -bottomX, bottomLabelY);
 
   char throttleText[18];
 
   if (hasLiveThrottle)
   {
-    snprintf(throttleText, sizeof(throttleText), "%d%%", liveThrottlePercent);
+    snprintf(throttleText, sizeof(throttleText), "%d", liveThrottlePercent);
   }
   else
   {
-    snprintf(throttleText, sizeof(throttleText), "---%%");
+    snprintf(throttleText, sizeof(throttleText), "---");
   }
 
-  createLabel(contentLayer, throttleText, &Xolonium_pn4D48pt7b, throttleColor, -105, 96);
-  drawAllInOneThrottleBars(liveThrottlePercent, hasLiveThrottle, throttleColor);
+  // With the ring the value is centered under its label (label x = -bottomX);
+  // full-screen it sits 6 px left of the label center. A 3-digit "100"
+  // still clears the lower-left shift dots.
+  // "100" ink spans about -128..-32 (48pt) / -152..-31 (60pt), still clear of
+  // the 3 px divider at 0 (only "100" gets that close; 0-99 is narrower).
+  const int throttleValueX = full ? -91 : -80;
+  createLabel(contentLayer, throttleText, bottomValueFont, throttleColor, throttleValueX, bottomValueY);
+  // Filled bar segments and the throttle number are both white (grey number
+  // with no data).
+  drawAllInOneThrottleBars(liveThrottlePercent, hasLiveThrottle, 0xFFFFFF);
 
   // Bottom right: intake air, no symbol.
   int intakeAirF = 0;
@@ -2031,26 +2384,75 @@ void showAllInOneGauge()
     {
       shownTemp = intakeAirF;
     }
+
+    // Demo: show the widest value, and color it by that value (in F).
+    if (demoMode)
+    {
+      shownTemp = demoTempValue(intakeAirUnitMode);
+      intakeAirF = intakeAirUnitMode == TEMP_UNIT_C ? shownTemp * 9 / 5 + 32 : shownTemp;
+    }
   }
 
   uint32_t intakeColor = getIntakeAirColor(intakeAirF, hasLiveIntakeAirTemp);
 
-  createLabel(contentLayer, "INTAKE AIR", &Xolonium_pn4D18pt7b, main, 108, 44);
+  char intakeLabel[20];
+  snprintf(intakeLabel, sizeof(intakeLabel), "INTAKE %s%s", degreeSymbol, unitText);
+  createLabel(contentLayer, intakeLabel, &Xolonium_pn4D24pt7b, main, bottomX, bottomLabelY);
 
   char intakeText[20];
 
   if (hasLiveIntakeAirTemp)
   {
-    snprintf(intakeText, sizeof(intakeText), "%d%s%s", shownTemp, degreeSymbol, unitText);
+    snprintf(intakeText, sizeof(intakeText), "%d", shownTemp);
   }
   else
   {
-    snprintf(intakeText, sizeof(intakeText), "---%s%s", degreeSymbol, unitText);
+    snprintf(intakeText, sizeof(intakeText), "---");
   }
 
-  createLabel(contentLayer, intakeText, &Xolonium_pn4D48pt7b, intakeColor, 108, 96);
+  createLabel(contentLayer, intakeText, bottomValueFont, intakeColor, bottomX, bottomValueY);
+}
 
-  drawBluetoothIcon();
+int validBatteryType()
+{
+  return (batteryType >= 0 && batteryType < BATTERY_TYPE_COUNT) ? batteryType : BATTERY_TYPE_LEAD_ACID;
+}
+
+// 0..4 bars for a voltage, using the selected battery type.
+int getBatteryBars(float volts)
+{
+  const int type = validBatteryType();
+  int bars = 0;
+
+  for (int i = 0; i < 4; i++)
+  {
+    if (volts >= BATTERY_BAR_VOLTS[type][i])
+    {
+      bars = i + 1;
+    }
+  }
+
+  return bars;
+}
+
+// Blue = charging, otherwise by bars: 0 red, 1-2 yellow, 3-4 green.
+uint32_t getBatteryVoltageColor(float volts, bool hasData)
+{
+  if (!hasData)
+  {
+    return 0x666666;
+  }
+
+  if (volts >= BATTERY_CHARGING_VOLTS[validBatteryType()])
+  {
+    return 0x0095FF;     // alternator charging
+  }
+
+  int bars = getBatteryBars(volts);
+
+  if (bars == 0) return 0xFF0000;   // discharged
+  if (bars <= 2) return 0xFFFF00;   // low / fair
+  return 0x00FF00;                  // good / high
 }
 
 void showBatteryGauge()
@@ -2060,43 +2462,23 @@ void showBatteryGauge()
   int mode = getCurrentRingColor();
   uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "BATTERY", &Xolonium_pn4D32pt7b, highlight, 0, -120);
+  createLabel(contentLayer, "BATTERY", &Xolonium_pn4D60pt7b, highlight, 0, -120);
 
   char voltageText[16];
 
   if (hasLiveVoltage)
   {
-    snprintf(voltageText, sizeof(voltageText), "%.1fv", liveBatteryVoltage);
+    snprintf(voltageText, sizeof(voltageText), "%.1fV", liveBatteryVoltage);
   }
   else
   {
-    snprintf(voltageText, sizeof(voltageText), "--.-v");
+    snprintf(voltageText, sizeof(voltageText), "--.-V");
   }
 
-  uint32_t voltageColor = 0xFFFFFF;
+  // Color and bars follow the battery type (Settings -> BATTERY).
+  uint32_t voltageColor = getBatteryVoltageColor(liveBatteryVoltage, hasLiveVoltage);
 
-  if (!hasLiveVoltage)
-  {
-    voltageColor = 0x666666;
-  }
-  else if (liveBatteryVoltage < 12.0)
-  {
-    voltageColor = 0xFF0000;     // low / problem
-  }
-  else if (liveBatteryVoltage < 12.6)
-  {
-    voltageColor = 0xFFFF00;     // weak battery voltage
-  }
-  else if (liveBatteryVoltage < 13.2)
-  {
-    voltageColor = 0x00FF00;     // healthy battery voltage
-  }
-  else
-  {
-    voltageColor = 0x0095FF;     // alternator charging blue
-  }
-
-  createLabel(contentLayer, voltageText, &Xolonium_pn4D72pt7b, voltageColor, 0, -30);
+  createLabel(contentLayer, voltageText, &Xolonium_digits112, voltageColor, 0, -10);
 
   // =====================================================
   // White dashboard battery icon with 1/4 segmented fill
@@ -2105,7 +2487,7 @@ void showBatteryGauge()
   const uint32_t iconWhite = 0xFFFFFF;
   const uint32_t fillColor = voltageColor;
 
-  const int batteryY = 78;
+  const int batteryY = 120;
 
   const int bodyW = 180;
   const int bodyH = 90;
@@ -2121,15 +2503,10 @@ void showBatteryGauge()
   const int innerW = bodyW - innerPad * 2;
   const int innerH = bodyH - innerPad * 2;
 
-  // Interior fill in 1/4 segments. Tuned to this Mazda's normal charging range.
+  // Interior fill in 1/4 segments, by the battery type's resting voltages.
   if (hasLiveVoltage)
   {
-    int filledSegments = 0;
-
-    if (liveBatteryVoltage >= 12.0) filledSegments = 1;
-    if (liveBatteryVoltage >= 12.5) filledSegments = 2;
-    if (liveBatteryVoltage >= 13.0) filledSegments = 3;
-    if (liveBatteryVoltage >= 13.4) filledSegments = 4;
+    int filledSegments = getBatteryBars(liveBatteryVoltage);
 
     const int segmentGap = 5;
     const int segmentW = (innerW - segmentGap * 3) / 4;
@@ -2174,16 +2551,20 @@ void showBatteryGauge()
   createSolidRect(contentLayer, 38, 10, 48, batteryY, iconWhite, LV_OPA_COVER, 2);
   createSolidRect(contentLayer, 10, 38, 48, batteryY, iconWhite, LV_OPA_COVER, 2);
 
-  drawBluetoothIcon();
 }
 
 void showRpmGauge()
 {
   clearLayer(contentLayer);
 
-  drawShiftLights(liveRpm, hasLiveRpm);
+  drawShiftLights(liveRpm, hasLiveRpm, SHIFT_ARC_WIDE);
 
-  createLabel(contentLayer, "RPM", &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, -120);
+  // Title uses the ring highlight color, like the other gauge screens.
+  // Full-screen (ring off): the shift dots sit at the edge, so the title moves
+  // up into the freed space, away from the number.
+  uint32_t highlight = getRingHighlightColor(getCurrentRingColor());
+  createLabel(contentLayer, "RPM", &Xolonium_pn4D60pt7b, highlight, 0,
+              useFullScreenLayout() ? -120 : -120);
 
   char rpmText[16];
 
@@ -2198,10 +2579,14 @@ void showRpmGauge()
 
   uint32_t rpmColor = hasLiveRpm ? 0xFFFFFF : 0x666666;
 
-  createLabel(contentLayer, rpmText, &Xolonium_pn4D72pt7b, rpmColor, 0, -25);
-
-  drawGearIcon();
-  drawBluetoothIcon();
+  // Digits-only font, as big as fits inside the shift dots. "8888" ink reaches
+  // its farthest corner (with the label 10 px above center) at:
+  //   ring on:  124 px font -> 176.5 px from center; dot glows start at 181
+  //   ring off: 134 px font -> 189.8 px from center; edge dot glows at 196.5
+  // Raised 10 px from the exact center so it looks centered between the
+  // title and the open bottom of the dot arc.
+  const lv_font_t *rpmFont = useFullScreenLayout() ? &Xolonium_digits134 : &Xolonium_digits124;
+  createLabel(contentLayer, rpmText, rpmFont, rpmColor, 0, -10);
 }
 
 void showSpeedGauge()
@@ -2212,7 +2597,8 @@ void showSpeedGauge()
   uint32_t main = getRingMainColor(mode);
   uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "SPEED", &Xolonium_pn4D32pt7b, highlight, 0, -120);
+  // Same 60pt title size as the RPM screen.
+  createLabel(contentLayer, "SPEED", &Xolonium_pn4D60pt7b, highlight, 0, -120);
 
   int shownSpeed = 0;
 
@@ -2232,6 +2618,7 @@ void showSpeedGauge()
 
   if (hasLiveSpeed)
   {
+    if (demoMode) shownSpeed = DEMO_SPEED;
     snprintf(speedText, sizeof(speedText), "%d", shownSpeed);
   }
   else
@@ -2239,13 +2626,15 @@ void showSpeedGauge()
     snprintf(speedText, sizeof(speedText), "---");
   }
 
-  createLabel(contentLayer, speedText, &Xolonium_pn4D72pt7b, hasLiveSpeed ? main : 0x555555, 0, -30);
+  // Digits-only 140 px font (digits and '-' only): digits 99 px wide, 92 px
+  // tall, so "188" is ~297 px wide. Ink spans about y -76..16, clear of the
+  // title above and MPH/KPH below; same layout with and without the ring.
+  createLabel(contentLayer, speedText, &Xolonium_digits140, hasLiveSpeed ? main : 0x555555, 0, -10);
 
   const char *unit = speedUnitMode == SPEED_UNIT_MPH ? "MPH" : "KPH";
 
-  createLabel(contentLayer, unit, &Xolonium_pn4D32pt7b, 0x00FF80, 0, 55);
-
-  drawBluetoothIcon();
+  // 72pt like the title; 120 px below the number.
+  createLabel(contentLayer, unit, &Xolonium_pn4D72pt7b, 0x00FF80, 0, 110);
 }
 
 void showCoolantGauge()
@@ -2255,7 +2644,7 @@ void showCoolantGauge()
   int mode = getCurrentRingColor();
   uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "COOLANT", &Xolonium_pn4D32pt7b, highlight, 0, -120);
+  createLabel(contentLayer, "COOLANT", &Xolonium_pn4D60pt7b, highlight, 0, -120);
 
   int coolantF = 0;
   int shownTemp = 0;
@@ -2274,6 +2663,13 @@ void showCoolantGauge()
     else
     {
       shownTemp = coolantF;
+    }
+
+    // Demo: show the widest value, and color it by that value (in F).
+    if (demoMode)
+    {
+      shownTemp = DEMO_COOLANT;
+      coolantF = coolantUnitMode == TEMP_UNIT_C ? shownTemp * 9 / 5 + 32 : shownTemp;
     }
 
     // Color thresholds are based on Fahrenheit engine temp ranges.
@@ -2306,35 +2702,18 @@ void showCoolantGauge()
     snprintf(tempText, sizeof(tempText), "---%s%s", degreeSymbol, unitText);
   }
 
-  createLabel(contentLayer, tempText, &Xolonium_pn4D72pt7b, tempColor, 0, -40);
+  createLabel(contentLayer, tempText, &Xolonium_digits112, tempColor, 0, -10);
 
   drawCoolantIcon(tempColor);
-  drawBluetoothIcon();
 }
 
+// Throttle position is not a warning value, so it has one fixed color
+// (white); the bar length shows how far the pedal is pressed. Grey = no data.
+// Used by the Throttle and All-In-One screens.
 uint32_t getThrottleColor(int percent, bool hasData)
 {
-  if (!hasData)
-  {
-    return 0x666666;
-  }
-
-  if (percent <= 25)
-  {
-    return 0x00FFFF;
-  }
-
-  if (percent <= 60)
-  {
-    return 0x00FF00;
-  }
-
-  if (percent <= 85)
-  {
-    return 0xFFFF00;
-  }
-
-  return 0xFF0000;
+  (void)percent;
+  return hasData ? 0xFFFFFF : 0x666666;
 }
 
 void drawThrottleSegments(int percent, bool hasData, uint32_t activeColor)
@@ -2387,7 +2766,7 @@ void showThrottleGauge()
   int mode = getCurrentRingColor();
   uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "THROTTLE", &Xolonium_pn4D32pt7b, highlight, 0, -120);
+  createLabel(contentLayer, "TPS", &Xolonium_pn4D60pt7b, highlight, 0, -120);
 
   char throttleText[16];
 
@@ -2402,9 +2781,8 @@ void showThrottleGauge()
 
   uint32_t throttleColor = getThrottleColor(liveThrottlePercent, hasLiveThrottle);
 
-  createLabel(contentLayer, throttleText, &Xolonium_pn4D72pt7b, throttleColor, 0, -30);
+  createLabel(contentLayer, throttleText, &Xolonium_digits112, throttleColor, 0, -10);
   drawThrottleSegments(liveThrottlePercent, hasLiveThrottle, throttleColor);
-  drawBluetoothIcon();
 }
 
 uint32_t getIntakeAirColor(int intakeAirF, bool hasData)
@@ -2439,7 +2817,7 @@ void showIntakeAirGauge()
   int mode = getCurrentRingColor();
   uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "INTAKE AIR", &Xolonium_pn4D32pt7b, highlight, 0, -120);
+  createLabel(contentLayer, "INTAKE AIR", &Xolonium_pn4D48pt7b, highlight, 0, -120);
 
   int intakeAirF = 0;
   int shownTemp = 0;
@@ -2458,6 +2836,13 @@ void showIntakeAirGauge()
     {
       shownTemp = intakeAirF;
     }
+
+    // Demo: show the widest value, and color it by that value (in F).
+    if (demoMode)
+    {
+      shownTemp = demoTempValue(intakeAirUnitMode);
+      intakeAirF = intakeAirUnitMode == TEMP_UNIT_C ? shownTemp * 9 / 5 + 32 : shownTemp;
+    }
   }
 
   uint32_t tempColor = getIntakeAirColor(intakeAirF, hasLiveIntakeAirTemp);
@@ -2473,10 +2858,9 @@ void showIntakeAirGauge()
     snprintf(tempText, sizeof(tempText), "---%s%s", degreeSymbol, unitText);
   }
 
-  createLabel(contentLayer, tempText, &Xolonium_pn4D72pt7b, tempColor, 0, -40);
+  createLabel(contentLayer, tempText, &Xolonium_digits112, tempColor, 0, -10);
 
   drawIntakeAirIcon(tempColor);
-  drawBluetoothIcon();
 }
 
 uint32_t getAirflowColor(float mafGps, bool hasData)
@@ -2504,48 +2888,6 @@ uint32_t getAirflowColor(float mafGps, bool hasData)
   return 0xFF0000;
 }
 
-void drawAirflowIcon(uint32_t iconColor)
-{
-  const int iconY = 78;
-
-  // Airflow/turbine icon made from simple LVGL shapes.
-  // Left air stream lines
-  createSolidRect(contentLayer, 78, 7, -62, iconY - 24, iconColor, LV_OPA_70, 3);
-  createSolidRect(contentLayer, 95, 7, -70, iconY,      iconColor, LV_OPA_90, 3);
-  createSolidRect(contentLayer, 78, 7, -62, iconY + 24, iconColor, LV_OPA_70, 3);
-
-  // Main turbine rings
-  lv_obj_t *outer = lv_obj_create(contentLayer);
-  lv_obj_set_size(outer, 88, 88);
-  lv_obj_align(outer, LV_ALIGN_CENTER, 42, iconY);
-  lv_obj_set_style_bg_opa(outer, LV_OPA_TRANSP, LV_PART_MAIN);
-  lv_obj_set_style_border_color(outer, lv_color_hex(iconColor), LV_PART_MAIN);
-  lv_obj_set_style_border_width(outer, 4, LV_PART_MAIN);
-  lv_obj_set_style_border_opa(outer, LV_OPA_80, LV_PART_MAIN);
-  lv_obj_set_style_radius(outer, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(outer, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(outer, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_t *inner = lv_obj_create(contentLayer);
-  lv_obj_set_size(inner, 56, 56);
-  lv_obj_align(inner, LV_ALIGN_CENTER, 42, iconY);
-  lv_obj_set_style_bg_opa(inner, LV_OPA_TRANSP, LV_PART_MAIN);
-  lv_obj_set_style_border_color(inner, lv_color_hex(iconColor), LV_PART_MAIN);
-  lv_obj_set_style_border_width(inner, 3, LV_PART_MAIN);
-  lv_obj_set_style_border_opa(inner, LV_OPA_70, LV_PART_MAIN);
-  lv_obj_set_style_radius(inner, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(inner, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(inner, LV_OBJ_FLAG_SCROLLABLE);
-
-  createDot(contentLayer, 42, iconY, 18, iconColor, LV_OPA_COVER);
-
-  // Turbine blades
-  createSolidRect(contentLayer, 8, 26, 42, iconY - 26, iconColor, LV_OPA_COVER, 3);
-  createSolidRect(contentLayer, 8, 26, 42, iconY + 26, iconColor, LV_OPA_COVER, 3);
-  createSolidRect(contentLayer, 26, 8, 16, iconY, iconColor, LV_OPA_COVER, 3);
-  createSolidRect(contentLayer, 26, 8, 68, iconY, iconColor, LV_OPA_COVER, 3);
-}
-
 void showAirflowGauge()
 {
   clearLayer(contentLayer);
@@ -2553,7 +2895,7 @@ void showAirflowGauge()
   int mode = getCurrentRingColor();
   uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "AIRFLOW", &Xolonium_pn4D32pt7b, highlight, 0, -120);
+  createLabel(contentLayer, "AIRFLOW", &Xolonium_pn4D60pt7b, highlight, 0, -120);
 
   // Keep the OBD-II MAF value internally in grams per second.
   // L/s is an estimated display conversion using standard air density.
@@ -2568,23 +2910,23 @@ void showAirflowGauge()
     airflowUnitText = "L/s";
   }
 
-  char mafText[24];
+  char mafValue[24];
 
   if (hasLiveMaf)
   {
-    snprintf(mafText, sizeof(mafText), "%.1f %s", airflowDisplay, airflowUnitText);
+    if (demoMode) airflowDisplay = 88.8;
+    snprintf(mafValue, sizeof(mafValue), "%.1f", airflowDisplay);
   }
   else
   {
-    snprintf(mafText, sizeof(mafText), "--.- %s", airflowUnitText);
+    snprintf(mafValue, sizeof(mafValue), "--.-");
   }
 
-  // MAF value and selected unit together, same 72pt font, centered.
-  createLabel(contentLayer, mafText, &Xolonium_pn4D72pt7b, airflowColor, 0, -30);
-
-  drawAirflowIcon(airflowColor);
-  drawBluetoothIcon();
+  createLabel(contentLayer, mafValue, &Xolonium_digits112, airflowColor, 0, -10);
+  createLabel(contentLayer, airflowUnitText, &Xolonium_pn4D60pt7b, airflowColor, 0, 110);
 }
+
+const float INSTANT_MPG_SMOOTH_MS = 1000.0f;   // instant MPG smoothing time constant
 
 uint32_t getMpgColor(float mpg, bool hasData)
 {
@@ -2613,6 +2955,13 @@ uint32_t getMpgColor(float mpg, bool hasData)
 
 bool calculateInstantMpg(float &mpgOut)
 {
+  if (demoMode)
+  {
+    // Displays as 35.0 in MPG and in L/100km.
+    mpgOut = mpgUnitMode == MPG_UNIT_L_PER_100KM ? 235.214583f / 35.0f : 35.0f;
+    return true;
+  }
+
   if (!hasLiveSpeed || !hasLiveMaf)
   {
     return false;
@@ -2641,15 +2990,6 @@ bool calculateInstantMpg(float &mpgOut)
   return true;
 }
 
-void drawMpgIcon(uint32_t iconColor)
-{
-  // Simple road/efficiency icon under the MPG value.
-  createSolidRect(contentLayer, 88, 6, 0, 82, iconColor, LV_OPA_COVER, 3);
-  createSolidRect(contentLayer, 52, 5, 0, 101, iconColor, LV_OPA_70, 3);
-  createSolidRect(contentLayer, 18, 5, -35, 101, iconColor, LV_OPA_30, 3);
-  createSolidRect(contentLayer, 18, 5, 35, 101, iconColor, LV_OPA_30, 3);
-}
-
 void showMpgGauge()
 {
   clearLayer(contentLayer);
@@ -2658,13 +2998,40 @@ void showMpgGauge()
   uint32_t highlight = getRingHighlightColor(mode);
 
   const char *unitTitle = mpgUnitMode == MPG_UNIT_L_PER_100KM ? "L/100km" : "MPG";
-  createLabel(contentLayer, unitTitle, &Xolonium_pn4D32pt7b, highlight, 0, -120);
+  createLabel(contentLayer, unitTitle, &Xolonium_pn4D60pt7b, highlight, 0, -120);
 
   // Keep all fuel-economy calculations internally in MPG.
   // L/100 km is display-only: L/100 km = 235.214583 / MPG.
   float instantMpg = 0.0;
   bool hasInstantMpg = calculateInstantMpg(instantMpg);
-  uint32_t instantColor = getMpgColor(instantMpg, hasInstantMpg);
+
+  // Light smoothing (~1 s time constant) so the instant number is readable
+  // instead of jumping on every reading. Restarts when the reading drops out.
+  static float smoothedInstantMpg = 0.0f;
+  static bool hasSmoothedInstant = false;
+  static unsigned long lastInstantSmoothMs = 0;
+  unsigned long nowMs = millis();
+
+  if (!hasInstantMpg)
+  {
+    hasSmoothedInstant = false;
+  }
+  else if (!hasSmoothedInstant)
+  {
+    smoothedInstantMpg = instantMpg;
+    hasSmoothedInstant = true;
+  }
+  else
+  {
+    float dt = (float)(nowMs - lastInstantSmoothMs);
+    float alpha = dt / (INSTANT_MPG_SMOOTH_MS + dt);
+    smoothedInstantMpg += alpha * (instantMpg - smoothedInstantMpg);
+    instantMpg = smoothedInstantMpg;
+  }
+  lastInstantSmoothMs = nowMs;
+
+  // Instant value stays white (grey with no data); only the average is colored.
+  uint32_t instantColor = hasInstantMpg ? 0xFFFFFF : 0x666666;
 
   float instantDisplay = instantMpg;
   if (mpgUnitMode == MPG_UNIT_L_PER_100KM && hasInstantMpg && instantMpg > 0.01f)
@@ -2683,7 +3050,7 @@ void showMpgGauge()
     snprintf(instantText, sizeof(instantText), "--.-");
   }
 
-  createLabel(contentLayer, instantText, &Xolonium_pn4D72pt7b, instantColor, 0, -60);
+  createLabel(contentLayer, instantText, &Xolonium_digits112, instantColor, 0, -10);
 
   // Lower value: trip average. Internally remains MPG and converts only for display.
   float averageMpg = 0.0;
@@ -2707,10 +3074,7 @@ void showMpgGauge()
     snprintf(averageText, sizeof(averageText), "--.- avg");
   }
 
-  createLabel(contentLayer, averageText, &Xolonium_pn4D60pt7b, averageColor, 0, 35);
-
-  drawMpgIcon(averageColor);
-  drawBluetoothIcon();
+  createLabel(contentLayer, averageText, &Xolonium_pn4D60pt7b, averageColor, 0, 110);
 }
 
 
@@ -2733,6 +3097,13 @@ float getCurrentMpgEstimate(bool &hasMpg)
 
 bool calculateAverageMpg(float &mpgOut)
 {
+  if (demoMode)
+  {
+    // Displays as 35.0 in MPG and in L/100km.
+    mpgOut = mpgUnitMode == MPG_UNIT_L_PER_100KM ? 235.214583f / 35.0f : 35.0f;
+    return true;
+  }
+
   if (mpgTripGallons <= 0.0001)
   {
     return false;
@@ -2756,6 +3127,11 @@ bool calculateAverageMpg(float &mpgOut)
 
 void updateAverageMpg()
 {
+  if (demoMode)
+  {
+    return;
+  }
+
   unsigned long now = millis();
 
   if (lastMpgAverageUpdateTime == 0)
@@ -2820,170 +3196,50 @@ void resetAverageMpg()
   redrawUI();
 }
 
-unsigned long getChronographElapsedMs()
+void setupHardwareButtons()
 {
-  if (chronoRunning)
-  {
-    return chronoElapsedMillis + (millis() - chronoStartMillis);
-  }
-
-  return chronoElapsedMillis;
-}
-
-const char *getChronographModeText()
-{
-  if (chronoMode == CHRONO_MODE_30_70) return "30-70 MPH";
-  if (chronoMode == CHRONO_MODE_60_100) return "60-100 MPH";
-  return "0-60 MPH";
-}
-
-const char *getChronographStatusText()
-{
-  if (chronoRunning) return "RUN";
-  if (chronoElapsedMillis > 0) return "STOP";
-  return "READY";
-}
-
-void toggleChronograph()
-{
-  if (currentScreen != SCREEN_CHRONO)
-  {
-    return;
-  }
-
-  if (chronoRunning)
-  {
-    chronoElapsedMillis = getChronographElapsedMs();
-    chronoRunning = false;
-  }
-  else
-  {
-    chronoStartMillis = millis();
-    chronoRunning = true;
-  }
-
-  lastChronoVisualTick = 0xFFFFFFFF;
-  lastChronoRedrawTime = 0;
-  redrawUI();
-}
-
-void resetChronograph()
-{
-  if (currentScreen != SCREEN_CHRONO)
-  {
-    return;
-  }
-
-  chronoRunning = false;
-  chronoElapsedMillis = 0;
-  chronoStartMillis = millis();
-  lastChronoVisualTick = 0xFFFFFFFF;
-  lastChronoRedrawTime = 0;
-  redrawUI();
-}
-
-void nextChronographMode()
-{
-  chronoMode++;
-  if (chronoMode >= CHRONO_MODE_COUNT) chronoMode = 0;
-  resetChronograph();
-}
-
-void previousChronographMode()
-{
-  chronoMode--;
-  if (chronoMode < 0) chronoMode = CHRONO_MODE_COUNT - 1;
-  resetChronograph();
-}
-
-void setupChronographButtons()
-{
-  if (CHRONO_POWER_BUTTON_PIN >= 0)
-  {
-    pinMode(CHRONO_POWER_BUTTON_PIN, INPUT_PULLUP);
-    chronoPowerButtonLast = digitalRead(CHRONO_POWER_BUTTON_PIN);
-  }
-
-  if (CHRONO_BOOT_BUTTON_PIN >= 0)
-  {
-    pinMode(CHRONO_BOOT_BUTTON_PIN, INPUT_PULLUP);
-    chronoBootButtonLast = digitalRead(CHRONO_BOOT_BUTTON_PIN);
-  }
+  pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
 
 #if BLUELINE_HAS_XPOWERS
-  // PWR button is exposed through the AXP2101 PMU as a short-press interrupt.
-  chronoPowerReady = chronoPower.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
+  // PWR button is exposed through the AXP2101 PMU as a long-press interrupt.
+  pmuReady = pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
 
-  if (chronoPowerReady)
+  if (pmuReady)
   {
-    chronoPower.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
-    chronoPower.clearIrqStatus();
-    chronoPower.enableIRQ(
-      XPOWERS_AXP2101_PKEY_SHORT_IRQ |
-      XPOWERS_AXP2101_PKEY_LONG_IRQ
-    );
-    Serial.println("PWR button enabled through AXP2101 PMU (short + long press)");
+    pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    pmu.clearIrqStatus();
+    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_LONG_IRQ);
+    Serial.println("PWR button enabled through AXP2101 PMU (long press)");
   }
   else
   {
-    Serial.println("Chronograph PWR button PMU init failed; touch start/stop still works");
+    Serial.println("AXP2101 PMU init failed; PWR + BOOT rotation unavailable");
   }
 #else
-  Serial.println("XPowersLib not found; PWR button start/stop unavailable");
+  Serial.println("XPowersLib not found; PWR + BOOT rotation unavailable");
 #endif
 }
 
-void handleChronographButtons()
+void handleHardwareButtons()
 {
-  unsigned long now = millis();
-
-  bool bootPressed = false;
-
-  if (CHRONO_BOOT_BUTTON_PIN >= 0)
-  {
-    bootPressed = digitalRead(CHRONO_BOOT_BUTTON_PIN) == LOW;
-  }
+  bool bootPressed = digitalRead(BOOT_BUTTON_PIN) == LOW;
 
 #if BLUELINE_HAS_XPOWERS
-  if (chronoPowerReady)
+  if (pmuReady)
   {
-    chronoPower.getIrqStatus();
+    pmu.getIrqStatus();
 
     // Global display rotation shortcut:
     // Hold BOOT, then continue holding PWR until the AXP2101 reports
     // a long PWR press. This works from any BlueLine One screen.
-    if (chronoPower.isPekeyLongPressIrq())
+    if (pmu.isPekeyLongPressIrq() && bootPressed && !rotationComboLatched)
     {
-      if (bootPressed && !rotationComboLatched)
-      {
-        rotationComboLatched = true;
-        lastChronoButtonTime = now;
-        Serial.println("PWR + BOOT long-hold detected: toggling display rotation");
-        toggleDisplayRotation();
-      }
-
-      chronoPower.clearIrqStatus();
-      return;
+      rotationComboLatched = true;
+      Serial.println("PWR + BOOT long-hold detected: toggling display rotation");
+      toggleDisplayRotation();
     }
 
-    // A normal PWR short press remains a chronograph Start/Stop action,
-    // but only while the Chronograph screen is active.
-    if (chronoPower.isPekeyShortPressIrq())
-    {
-      if (currentScreen == SCREEN_CHRONO &&
-          !bootPressed &&
-          now - lastChronoButtonTime >= CHRONO_BUTTON_DEBOUNCE)
-      {
-        lastChronoButtonTime = now;
-        toggleChronograph();
-      }
-
-      chronoPower.clearIrqStatus();
-    }
-    else
-    {
-      chronoPower.clearIrqStatus();
-    }
+    pmu.clearIrqStatus();
   }
 #endif
 
@@ -2992,252 +3248,6 @@ void handleChronographButtons()
   {
     rotationComboLatched = false;
   }
-
-  if (currentScreen != SCREEN_CHRONO)
-  {
-    chronoBootButtonLast = !bootPressed;
-    return;
-  }
-
-  if (now - lastChronoButtonTime < CHRONO_BUTTON_DEBOUNCE)
-  {
-    chronoBootButtonLast = !bootPressed;
-    return;
-  }
-
-  // Fallback direct GPIO PWR button path, only used if a readable GPIO is mapped.
-  if (CHRONO_POWER_BUTTON_PIN >= 0)
-  {
-    bool powerState = digitalRead(CHRONO_POWER_BUTTON_PIN);
-
-    if (chronoPowerButtonLast == true &&
-        powerState == false &&
-        !bootPressed)
-    {
-      lastChronoButtonTime = now;
-      chronoPowerButtonLast = powerState;
-      toggleChronograph();
-      return;
-    }
-
-    chronoPowerButtonLast = powerState;
-  }
-
-  // BOOT button: reset chronograph on a normal single press.
-  // If PWR+BOOT is being used for rotation, the long-PWR path above wins.
-  if (CHRONO_BOOT_BUTTON_PIN >= 0)
-  {
-    bool bootState = !bootPressed;
-
-    if (chronoBootButtonLast == true && bootState == false)
-    {
-      lastChronoButtonTime = now;
-      chronoBootButtonLast = bootState;
-      resetChronograph();
-      return;
-    }
-
-    chronoBootButtonLast = bootState;
-  }
-}
-
-void updateChronograph()
-{
-  if (currentScreen != SCREEN_CHRONO || !chronoRunning)
-  {
-    return;
-  }
-
-  unsigned long now = millis();
-  if (now - lastChronoRedrawTime < CHRONO_REDRAW_INTERVAL)
-  {
-    return;
-  }
-
-  lastChronoRedrawTime = now;
-
-  // Stopwatch feel: the hand only visually advances once per second.
-  // This avoids constantly redrawing the same hand position and makes it
-  // behave more like a traditional chronograph.
-  unsigned long elapsed = getChronographElapsedMs();
-  unsigned long visualTick = elapsed / CHRONO_SECOND_HAND_TICK_MS;
-
-  if (visualTick != lastChronoVisualTick)
-  {
-    lastChronoVisualTick = visualTick;
-    redrawUI();
-  }
-}
-
-void drawChronoSubdialNumber(int cx, int cy, const char *text, float angleDeg, int radius, uint32_t color)
-{
-  if (text == nullptr || strlen(text) == 0)
-  {
-    return;
-  }
-
-  float rad = (angleDeg - 90.0) * DEG_TO_RAD;
-  int x = cx + (int)(cos(rad) * radius);
-  int y = cy + (int)(sin(rad) * radius);
-
-  createLabel(contentLayer, text, &Xolonium_pn4D18pt7b, color, x, y);
-}
-
-void drawChronoSubdial(int cx, int cy, int radius, const char *topText, const char *rightLowerText, const char *leftLowerText, uint32_t color, float handAngleDeg)
-{
-  lv_obj_t *dial = lv_obj_create(contentLayer);
-  lv_obj_set_size(dial, radius * 2, radius * 2);
-  lv_obj_align(dial, LV_ALIGN_CENTER, cx, cy);
-  lv_obj_set_style_bg_opa(dial, LV_OPA_TRANSP, LV_PART_MAIN);
-  lv_obj_set_style_border_color(dial, lv_color_hex(0x1E5B78), LV_PART_MAIN);
-  lv_obj_set_style_border_width(dial, 2, LV_PART_MAIN);
-  lv_obj_set_style_border_opa(dial, LV_OPA_80, LV_PART_MAIN);
-  lv_obj_set_style_radius(dial, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(dial, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(dial, LV_OBJ_FLAG_SCROLLABLE);
-
-  for (int i = 0; i < 12; i++)
-  {
-    float angle = i * 30.0;
-    float rad = (angle - 90.0) * DEG_TO_RAD;
-    int x1 = cx + (int)(cos(rad) * (radius - 8));
-    int y1 = cy + (int)(sin(rad) * (radius - 8));
-    int x2 = cx + (int)(cos(rad) * (radius - 3));
-    int y2 = cy + (int)(sin(rad) * (radius - 3));
-    createChronoLine(x1, y1, x2, y2, 0xFFFFFF, 2, LV_OPA_70);
-  }
-
-  // Subdial numbers: top, lower-right, lower-left.
-  drawChronoSubdialNumber(cx, cy, topText, 0.0, radius - 22, 0xFFFFFF);
-  drawChronoSubdialNumber(cx, cy, rightLowerText, 120.0, radius - 22, 0xFFFFFF);
-  drawChronoSubdialNumber(cx, cy, leftLowerText, 240.0, radius - 22, 0xFFFFFF);
-
-  // Functional red subdial hand. 0 degrees parks at 12 o'clock.
-  float rad = (handAngleDeg - 90.0) * DEG_TO_RAD;
-  int x2 = cx + (int)(cos(rad) * (radius - 14));
-  int y2 = cy + (int)(sin(rad) * (radius - 14));
-
-  createChronoLine(cx, cy, x2, y2, 0xFF2020, 4, LV_OPA_COVER);
-  createDot(contentLayer, cx, cy, 14, 0xFFFFFF, LV_OPA_COVER);
-  createDot(contentLayer, cx, cy, 6, 0xFF2020, LV_OPA_COVER);
-}
-
-void drawChronoHand(float angleDeg, int length, uint32_t color, int width)
-{
-  float rad = (angleDeg - 90.0) * DEG_TO_RAD;
-  int x2 = (int)(cos(rad) * length);
-  int y2 = (int)(sin(rad) * length);
-  int x1 = (int)(cos(rad + PI) * 28);
-  int y1 = (int)(sin(rad + PI) * 28);
-
-  createChronoLine(x1, y1, x2, y2, color, width, LV_OPA_COVER);
-  createDot(contentLayer, 0, 0, 26, 0xCCCCCC, LV_OPA_COVER);
-  createDot(contentLayer, 0, 0, 14, 0x151515, LV_OPA_COVER);
-  createDot(contentLayer, 0, 0, 8, color, LV_OPA_COVER);
-}
-
-void drawChronoDial(uint32_t mainColor, uint32_t highlightColor)
-{
-  chronoLinePointIndex = 0;
-
-  createRing(contentLayer, 430, 2, 0x0B2D44, LV_OPA_COVER);
-  createRing(contentLayer, 404, 2, mainColor, LV_OPA_70);
-  createRing(contentLayer, 382, 1, 0xFFFFFF, LV_OPA_50);
-
-  // Tachymetre markers use the same formula-positioned scale as the numbers.
-  // This replaces the old evenly-spaced 5-second / 5-minute dial markers.
-  const int tachyMarkerValues[] = {
-    60, 65, 70, 75, 80, 85, 90, 95, 100, 110,
-    140, 150, 160, 180, 200, 240, 300, 400
-  };
-
-  for (int i = 0; i < (int)(sizeof(tachyMarkerValues) / sizeof(tachyMarkerValues[0])); i++)
-  {
-    int value = tachyMarkerValues[i];
-
-    // Keep every labeled tachymetre marker consistent.
-    // This makes 65 / 75 / 85 match 60 / 70 / 80 instead of looking like minor ticks.
-    createTachymetreMarker(
-      value,
-      176,
-      194,
-      0xFFFFFF,
-      3,
-      LV_OPA_COVER
-    );
-  }
-
-  // Accurate TAG-style tachymetre scale.
-  // Numbers are placed from the tachymetre formula instead of even spacing:
-  // value = 3600 / elapsed seconds.
-  const int tachyRadius = 158;
-
-  createTachymetreLabel("60",  60,  &Xolonium_pn4D24pt7b, 0xFFFFFF, 152);
-  createTachymetreLabel("65",  65,  &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("70",  70,  &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("75",  75,  &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("80",  80,  &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("85",  85,  &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("90",  90,  &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("100", 100, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("110", 110, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("140", 140, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("150", 150, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("160", 160, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("180", 180, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("200", 200, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("240", 240, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("300", 300, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-  createTachymetreLabel("400", 400, &Xolonium_pn4D18pt7b, 0xFFFFFF, tachyRadius);
-
-  // Top branding, inspired by the mockup.
-  createLabel(contentLayer, "BlueLine One", &Xolonium_pn4D24pt7b, 0xFFFFFF, 0, -105);
-  createLabel(contentLayer, "Chronograph", &Xolonium_pn4D18pt7b, 0xC8C8C8, 0, -74);
-
-  // Bluetooth symbol is drawn at the bottom like the other gauges.
-}
-
-void showChronographGauge()
-{
-  clearLayer(contentLayer);
-
-  int mode = getCurrentRingColor();
-  uint32_t main = getRingMainColor(mode);
-  uint32_t highlight = getRingHighlightColor(mode);
-
-  drawChronoDial(main, highlight);
-
-  unsigned long elapsed = getChronographElapsedMs();
-
-  // Stopwatch-style ticking seconds hand.
-  // 1 tick per second = one visual step every 1000 ms.
-  // A full 60-second revolution has 60 ticks, so each tick moves 6 degrees.
-  unsigned long tickedElapsed = (elapsed / CHRONO_SECOND_HAND_TICK_MS) * CHRONO_SECOND_HAND_TICK_MS;
-  float handAngle = (float)(tickedElapsed % 60000UL) * 360.0 / 60000.0;
-
-  // Functional watch-style subdials.
-  // Left = 12-hour counter, right = 30-minute counter, bottom = 60-second counter.
-  float elapsedHours = (float)tickedElapsed / 3600000.0;
-  float elapsedMinutes = (float)tickedElapsed / 60000.0;
-  float elapsedSeconds = (float)(tickedElapsed % 60000UL) / 1000.0;
-
-  float hourHandAngle = fmod(elapsedHours, 12.0) * 30.0;
-  float minuteHandAngle = fmod(elapsedMinutes, 30.0) * 12.0;
-  float secondSubdialAngle = elapsedSeconds * 6.0;
-
-  drawChronoSubdial(-82, 0, 54, "12", "4",  "8",  main, hourHandAngle);
-  drawChronoSubdial(82, 0, 54, "30", "10", "20", main, minuteHandAngle);
-
-  // Bottom seconds subdial moved up slightly with 60 at 12 o'clock.
-  drawChronoSubdial(0, 92, 43, "60", "", "", highlight, secondSubdialAngle);
-
-  // Draw the main red chronograph hand after the dial and subdials so it sits
-  // on the foreground instead of being hidden under the subdial objects.
-  drawChronoHand(handAngle, 166, 0xFF2020, 4);
-
-  // Match the other gauges: Bluetooth symbol at the 6 o'clock area.
-  // Keep it last so the Bluetooth icon stays readable at the bottom.
-  drawBluetoothIcon();
 }
 
 
@@ -3342,6 +3352,13 @@ void drawTpmsTire(int x, int y, const char *cornerLabel, float psi, bool hasData
     }
   }
 
+  if (demoMode)
+  {
+    snprintf(valueText, sizeof(valueText), "%s",
+             tpmsUnitMode == TPMS_UNIT_KPA ? "888" :
+             tpmsUnitMode == TPMS_UNIT_BAR ? "8.88" : "88.8");
+  }
+
   createLabel(contentLayer, valueText, &Xolonium_pn4D48pt7b, color, x, y - 16);
 
   // Horizontal accent line directly under the pressure number / --.- value.
@@ -3414,13 +3431,192 @@ void showTpmsGauge()
   drawTpmsTire(-105, 70, "RL", liveTpmsPsi[2], hasLiveTpms[2], getTpmsColor(liveTpmsPsi[2], hasLiveTpms[2]));
   drawTpmsTire(105, 70, "RR", liveTpmsPsi[3], hasLiveTpms[3], getTpmsColor(liveTpmsPsi[3], hasLiveTpms[3]));
 
-  drawBluetoothIcon();
+}
+
+// Fuel screen: a tall tank-style bar that empties downward. The bar covers
+// the fuel above the reserve, so it is empty when the tank reaches
+// FUEL_RESERVE_LITERS, like the E mark on a fuel gauge. From then on the
+// amount left (liters or gallons, Settings -> UNITS -> FUEL LEVEL) appears
+// under the bar in red.
+void showFuelGauge()
+{
+  clearLayer(contentLayer);
+
+  int mode = getCurrentRingColor();
+  uint32_t highlight = getRingHighlightColor(mode);
+
+  createLabel(contentLayer, "FUEL", &Xolonium_pn4D48pt7b, highlight, 0, -165);
+
+  const bool hasData = hasLiveFuel;
+  const float liters = liveFuelLiters;
+
+  float fraction = 0.0f;
+  if (hasData)
+  {
+    fraction = (liters - FUEL_RESERVE_LITERS) / (FUEL_TANK_LITERS - FUEL_RESERVE_LITERS);
+    fraction = constrain(fraction, 0.0f, 1.0f);
+  }
+
+  const bool empty = hasData && liters <= FUEL_RESERVE_LITERS;
+
+  uint32_t fillColor = fraction <= 0.25f ? 0xFFAA00 : 0x00FF80;
+  uint32_t outlineColor = !hasData ? 0x666666 : (empty ? 0xFF0000 : 0xFFFFFF);
+
+  // Bar: 110 x 220 outline centered at y -25 (spans -135..85).
+  const int barW = 110;
+  const int barH = 220;
+  const int barY = -25;
+  const int border = 5;
+  const int innerPad = 9;
+  const int innerW = barW - innerPad * 2;
+  const int innerH = barH - innerPad * 2;
+  const int innerBottom = barY + innerH / 2;
+
+  // Fill from the bottom up.
+  int fillH = (int)(innerH * fraction + 0.5f);
+  if (fillH > 0)
+  {
+    createSolidRect(contentLayer, innerW, fillH, 0, innerBottom - fillH / 2,
+                    fillColor, LV_OPA_COVER, 4);
+  }
+
+  // Quarter marks across the bar (drawn over the fill).
+  for (int q = 1; q <= 3; q++)
+  {
+    int markY = innerBottom - innerH * q / 4;
+    createSolidRect(contentLayer, innerW, 3, 0, markY, 0x000000, LV_OPA_70, 0);
+  }
+
+  lv_obj_t *outline = lv_obj_create(contentLayer);
+  lv_obj_set_size(outline, barW, barH);
+  lv_obj_align(outline, LV_ALIGN_CENTER, 0, barY);
+  lv_obj_set_style_bg_opa(outline, LV_OPA_TRANSP, LV_PART_MAIN);
+  lv_obj_set_style_border_color(outline, lv_color_hex(outlineColor), LV_PART_MAIN);
+  lv_obj_set_style_border_width(outline, border, LV_PART_MAIN);
+  lv_obj_set_style_radius(outline, 10, LV_PART_MAIN);
+  lv_obj_set_style_pad_all(outline, 0, LV_PART_MAIN);
+  lv_obj_clear_flag(outline, LV_OBJ_FLAG_SCROLLABLE);
+
+  // F / E marks right of the bar.
+  createLabel(contentLayer, "F", &Xolonium_pn4D32pt7b, 0xAAAAAA, 80, barY - innerH / 2 + 12);
+  createLabel(contentLayer, "E", &Xolonium_pn4D32pt7b, empty ? 0xFF0000 : 0xAAAAAA, 80, innerBottom);
+
+  // Range = all fuel left x the trip average MPG (the same average as the MPG
+  // screen; this screen also adds to it). Miles or km follow the speed unit.
+  float averageMpg = 0.0f;
+  bool hasRange = false;
+
+  if (demoMode)
+  {
+    averageMpg = 35.0f;
+    hasRange = hasData;
+  }
+  else
+  {
+    hasRange = hasData && calculateAverageMpg(averageMpg) && averageMpg > 0.1f;
+  }
+
+  const bool km = speedUnitMode == SPEED_UNIT_KPH;
+  char rangeText[16];
+
+  if (hasRange)
+  {
+    float miles = (liters / LITERS_PER_US_GALLON) * averageMpg;
+    int shownRange = (int)((km ? miles * 1.609344f : miles) + 0.5f);
+    snprintf(rangeText, sizeof(rangeText), "%d", shownRange);
+  }
+  else
+  {
+    snprintf(rangeText, sizeof(rangeText), "---");
+  }
+
+  const uint32_t rangeColor = !hasRange ? 0x666666 : (empty ? 0xFF0000 : 0xFFFFFF);
+
+  // Range: stacked left of the bar (the F / E marks are on the right), the
+  // same in every state. About 140 px of room between the bar and the ring:
+  // 3 digits at 48pt are ~102 px wide (realistic ranges are 3 digits).
+  const int rangeX = -130;
+  createLabel(contentLayer, "RANGE", &Xolonium_pn4D32pt7b, 0xAAAAAA, rangeX, barY - 35);
+  createLabel(contentLayer, rangeText, &Xolonium_pn4D60pt7b, rangeColor, rangeX, barY + 10);
+  createLabel(contentLayer, km ? "KM" : "MI", &Xolonium_pn4D48pt7b, 0xAAAAAA, rangeX, barY + 55);
+
+  // Amount left under the bar: only once the bar is empty (or dashes with
+  // no data). 60pt: "4.8 GAL" is ~260 px, inside the ring at this height.
+  if (empty || !hasData)
+  {
+    const bool gallons = fuelLevelUnitMode == FUEL_LEVEL_UNIT_GAL;
+    const char *unitText = gallons ? "GAL" : "L";
+    char amountText[24];
+
+    if (hasData)
+    {
+      float shown = gallons ? liters / LITERS_PER_US_GALLON : liters;
+      snprintf(amountText, sizeof(amountText), "%.1f %s", shown, unitText);
+    }
+    else
+    {
+      snprintf(amountText, sizeof(amountText), "--.- %s", unitText);
+    }
+
+    createLabel(contentLayer, amountText, &Xolonium_pn4D60pt7b,
+                hasData ? 0xFF0000 : 0x666666, 0, 135);
+  }
 }
 
 // =====================================================
 // Menu Screens
 // =====================================================
 
+
+// Raw values for the demo: drive the colors, bars and shift dots.
+// Converted numbers (MPH, temperatures, airflow, MPG, TPMS) are forced to 8s
+// where they are formatted.
+void applyDemoValues()
+{
+  liveRpm = 8888;               hasLiveRpm = true;
+  liveSpeedKph = 142;           hasLiveSpeed = true;
+  liveCoolantTempC = 87;        hasLiveCoolantTemp = true;
+  liveIntakeAirTempC = 31;      hasLiveIntakeAirTemp = true;
+  liveThrottlePercent = 100;    hasLiveThrottle = true;   // widest throttle value
+  liveBatteryVoltage = 13.2;    hasLiveVoltage = true;
+  liveMafGps = 88.8;            hasLiveMaf = true;
+  lastRpmUpdateMs = millis();
+
+  for (int i = 0; i < 4; i++)
+  {
+    liveTpmsPsi[i] = 32.0;
+    hasLiveTpms[i] = true;
+  }
+
+  // Below the reserve, so the fuel screen shows its empty bar and the
+  // amount left (the widest layout).
+  liveFuelLiters = 45.0;
+  hasLiveFuel = true;
+}
+
+void setDemoMode(bool on)
+{
+  if (demoMode == on)
+  {
+    return;
+  }
+
+  demoMode = on;
+  clearLiveData();
+
+  if (on)
+  {
+    applyDemoValues();
+  }
+
+  Serial.println(on ? "Demo mode ON" : "Demo mode OFF");
+}
+
+int demoTempValue(int unitMode)
+{
+  (void)unitMode;   // same number in F and C
+  return DEMO_INTAKE;
+}
 
 void clearLiveData()
 {
@@ -3451,6 +3647,12 @@ void clearLiveData()
     hasLiveTpms[i] = false;
     lastTpmsUpdateMs[i] = 0;
   }
+
+  liveFuelLiters = 0.0;
+  hasLiveFuel = false;
+  lastFuelUpdateMs = 0;
+
+  resetObdValueHold();
 }
 
 // =====================================================
@@ -3529,8 +3731,8 @@ bool isGaugeScreen()
          currentScreen == SCREEN_INTAKE_AIR ||
          currentScreen == SCREEN_AIRFLOW ||
          currentScreen == SCREEN_MPG ||
-         currentScreen == SCREEN_CHRONO ||
-         currentScreen == SCREEN_TPMS;
+         currentScreen == SCREEN_TPMS ||
+         currentScreen == SCREEN_FUEL;
 }
 
 void cycleBrightness()
@@ -3714,7 +3916,10 @@ void sortBleResults()
   {
     for (int j = i + 1; j < bleResultCount; j++)
     {
-      if (bleResults[j].score > bleResults[i].score)
+      // Highest score first; on a tie, the stronger signal first.
+      if (bleResults[j].score > bleResults[i].score ||
+          (bleResults[j].score == bleResults[i].score &&
+           bleResults[j].rssi > bleResults[i].rssi))
       {
         BleCandidate temp = bleResults[i];
         bleResults[i] = bleResults[j];
@@ -3800,6 +4005,7 @@ void scanBleDevices()
   sortBleResults();
   scanner->clearResults();
 
+  bleSelectIndex = 0;   // start on the most likely adapter
   bleMenuState = BLE_MENU_SELECT;
   bleStatusText = bleResultCount == 0 ? "NO DEVICES" : "SELECT DEVICE";
   redrawUI();
@@ -3808,6 +4014,8 @@ void scanBleDevices()
 
 void disconnectBle()
 {
+  ObdLinkGuard linkGuard;   // wait for any in-flight poll on core 0
+
   if (bleClient != nullptr)
   {
     if (bleClient->isConnected())
@@ -3826,6 +4034,7 @@ void disconnectBle()
   bleStatusText = "DISCONNECTED";
 
   clearLiveData();
+  resetObdLatency();
 }
 
 bool waitForObdTestResponse(unsigned long timeoutMs)
@@ -3838,13 +4047,13 @@ bool waitForObdTestResponse(unsigned long timeoutMs)
     lv_timer_handler();
     delay(5);
 
-    if (obdRxBuffer.indexOf(">") >= 0)
+    if (obdRxHasPrompt())
     {
       break;
     }
   }
 
-  String response = obdRxBuffer;
+  String response = obdRxSnapshot();
   response.trim();
 
   if (response.length() == 0)
@@ -3910,7 +4119,7 @@ bool verifyCurrentObdBleProfile()
   if (waitForObdTestResponse(700))
   {
     Serial.print("[BLE PROFILE] ATI response: ");
-    Serial.println(obdRxBuffer);
+    Serial.println(obdRxSnapshot());
     Serial.println("[BLE PROFILE] Communication verified with Write Without Response");
     return true;
   }
@@ -3930,7 +4139,7 @@ bool verifyCurrentObdBleProfile()
   if (waitForObdTestResponse(900))
   {
     Serial.print("[BLE PROFILE] ATI response: ");
-    Serial.println(obdRxBuffer);
+    Serial.println(obdRxSnapshot());
     Serial.println("[BLE PROFILE] Communication verified with Write With Response");
     return true;
   }
@@ -4088,6 +4297,8 @@ bool connectToBleResult(int index, int failReturnState)
 {
   if (index < 0 || index >= bleResultCount) return false;
 
+  ObdLinkGuard linkGuard;   // core 0 polling stays off the link until this returns
+
   initBleIfNeeded();
 
   clearLiveData();
@@ -4140,6 +4351,7 @@ bool connectToBleResult(int index, int failReturnState)
 
   Serial.println("BLE connected");
   bleConnected = true;
+  setDemoMode(false);
   connectedBleName = name;
   connectedBleAddress = address;
 
@@ -4211,9 +4423,14 @@ bool connectToBleResult(int index, int failReturnState)
   forceLvglRefresh();
   delay(700);
 
-  if (lastGaugeScreen != SCREEN_ALL_IN_ONE && lastGaugeScreen != SCREEN_BATTERY && lastGaugeScreen != SCREEN_RPM && lastGaugeScreen != SCREEN_SPEED && lastGaugeScreen != SCREEN_COOLANT && lastGaugeScreen != SCREEN_THROTTLE && lastGaugeScreen != SCREEN_INTAKE_AIR && lastGaugeScreen != SCREEN_AIRFLOW && lastGaugeScreen != SCREEN_MPG && lastGaugeScreen != SCREEN_CHRONO && lastGaugeScreen != SCREEN_TPMS)
+  if (lastGaugeScreen != SCREEN_ALL_IN_ONE && lastGaugeScreen != SCREEN_BATTERY && lastGaugeScreen != SCREEN_RPM && lastGaugeScreen != SCREEN_SPEED && lastGaugeScreen != SCREEN_COOLANT && lastGaugeScreen != SCREEN_THROTTLE && lastGaugeScreen != SCREEN_INTAKE_AIR && lastGaugeScreen != SCREEN_AIRFLOW && lastGaugeScreen != SCREEN_MPG && lastGaugeScreen != SCREEN_TPMS && lastGaugeScreen != SCREEN_FUEL)
   {
     lastGaugeScreen = SCREEN_ALL_IN_ONE;
+  }
+
+  if (!isScreenShown(lastGaugeScreen))
+  {
+    lastGaugeScreen = firstShownScreen();
   }
 
   currentScreen = lastGaugeScreen;
@@ -4258,6 +4475,8 @@ bool connectToSavedBleQuiet()
   {
     return false;
   }
+
+  ObdLinkGuard linkGuard;   // core 0 polling stays off the link until this returns
 
   initBleIfNeeded();
   clearLiveData();
@@ -4330,6 +4549,7 @@ bool connectToSavedBleQuiet()
   }
 
   bleConnected = true;
+  setDemoMode(false);
   obdReady = true;
   connectedBleName = savedName;
   connectedBleAddress = savedAddress;
@@ -4441,6 +4661,8 @@ void handleAutoReconnect()
 
 void onObdNotify(BLERemoteCharacteristic *characteristic, uint8_t *data, size_t length, bool isNotify)
 {
+  obdRxLock();
+
   for (size_t i = 0; i < length; i++)
   {
     char c = (char)data[i];
@@ -4450,11 +4672,15 @@ void onObdNotify(BLERemoteCharacteristic *characteristic, uint8_t *data, size_t 
       obdRxBuffer += c;
     }
   }
+
+  obdRxUnlock();
 }
 
 void clearObdRxBuffer()
 {
+  obdRxLock();
   obdRxBuffer = "";
+  obdRxUnlock();
 }
 
 bool sendObdCommandRaw(const String &command)
@@ -4468,6 +4694,13 @@ bool sendObdCommandRaw(const String &command)
 
   if (bleClient == nullptr || !bleClient->isConnected())
   {
+    if (inObdPollTask())
+    {
+      // Core 0: don't tear down shared state here; loop() does the cleanup.
+      obdLinkLost = true;
+      return false;
+    }
+
     bleConnected = false;
     obdReady = false;
     obdInitDone = false;
@@ -4494,10 +4727,46 @@ bool sendObdCommandRaw(const String &command)
   return true;
 }
 
+// Called on core 0 after each polled command (see sendObdCommand).
+void recordObdLatency(bool gotPrompt, unsigned long elapsedMs)
+{
+  if (!gotPrompt)
+  {
+    obdLatencyTimedOut = true;
+    return;
+  }
+
+  obdLatencyTimedOut = false;
+  uint32_t sampleX8 = (uint32_t)elapsedMs * 8;
+
+  if (!obdLatencyHasValue)
+  {
+    obdLatencyAvgX8 = sampleX8;   // first sample seeds the average
+    obdLatencyHasValue = true;
+  }
+  else
+  {
+    // avg += (sample - avg) / 8, in x8 fixed point
+    int32_t avg = (int32_t)obdLatencyAvgX8;
+    avg += ((int32_t)sampleX8 - avg) / 8;
+    obdLatencyAvgX8 = (uint32_t)avg;
+  }
+}
+
+void resetObdLatency()
+{
+  obdLatencyHasValue = false;
+  obdLatencyTimedOut = false;
+  obdLatencyAvgX8 = 0;
+}
+
 String sendObdCommand(const String &command, unsigned long timeoutMs)
 {
   obdCommandAbortedForTouch = false;
   clearObdRxBuffer();
+
+  // Round trip starts before the BLE write, so it covers the whole path.
+  unsigned long sendStart = millis();
 
   if (!sendObdCommandRaw(command))
   {
@@ -4506,31 +4775,85 @@ String sendObdCommand(const String &command, unsigned long timeoutMs)
 
   unsigned long start = millis();
 
-  while (millis() - start < timeoutMs)
+  if (inObdPollTask())
   {
-    // Touch/swipe must win over OBD. If the user starts swiping, abort the
-    // current OBD wait instead of blocking screen navigation.
-    handleTouch();
-    handleRepeatButtonHold();
+    // Core 0: the UI runs on its own core, so just wait for the ELM prompt.
+    bool gotPrompt = false;
 
-    if (touchActive || pendingTouchRelease ||
-        (millis() - lastUserTouchActivityTime < OBD_TOUCH_PAUSE_TIME))
+    while (millis() - start < timeoutMs)
     {
-      obdCommandAbortedForTouch = true;
-      return "";
+      vTaskDelay(pdMS_TO_TICKS(2));
+
+      if (obdRxHasPrompt())
+      {
+        gotPrompt = true;
+        break;
+      }
     }
 
-    lv_tick_inc(5);
-    lv_timer_handler();
-    delay(5);
-
-    if (obdRxBuffer.indexOf(">") >= 0)
+    // Latency: only commands that reach the car. Adapter-only AT commands
+    // (ATSH header switches etc.) answer instantly and would skew the
+    // average; ATRV is the battery gauge's own reading, so it counts.
+    if (!command.startsWith("AT") || command == "ATRV")
     {
-      break;
+      recordObdLatency(gotPrompt, millis() - sendStart);
+    }
+
+    // Timed out: count it as a miss, but let the adapter finish first (see
+    // OBD_RESYNC_MS) so the late answer can't interrupt or pollute the next
+    // request. Whatever arrives is discarded.
+    if (!gotPrompt)
+    {
+      unsigned long resyncStart = millis();
+
+      while (millis() - resyncStart < OBD_RESYNC_MS)
+      {
+        vTaskDelay(pdMS_TO_TICKS(2));
+
+        if (obdRxHasPrompt())
+        {
+          break;
+        }
+      }
+
+      clearObdRxBuffer();
+
+      Serial.print("OBD ");
+      Serial.print(command);
+      Serial.println(" => timeout");
+
+      return "";
+    }
+  }
+  else
+  {
+    // Core 1 (connect / adapter init): keep the UI alive while waiting.
+    while (millis() - start < timeoutMs)
+    {
+      // Touch/swipe must win over OBD. If the user starts swiping, abort the
+      // current OBD wait instead of blocking screen navigation.
+      handleTouch();
+      handleRepeatButtonHold();
+
+      if (touchActive || pendingTouchRelease ||
+          (millis() - lastUserTouchActivityTime < OBD_TOUCH_PAUSE_TIME))
+      {
+        obdCommandAbortedForTouch = true;
+        return "";
+      }
+
+      lv_tick_inc(5);
+      lv_timer_handler();
+      delay(5);
+
+      if (obdRxHasPrompt())
+      {
+        break;
+      }
     }
   }
 
-  String response = obdRxBuffer;
+  String response = obdRxSnapshot();
   response.trim();
 
   Serial.print("OBD ");
@@ -4746,6 +5069,7 @@ void parseRpm(const String &response)
   {
     liveRpm = rpm;
     hasLiveRpm = true;
+    lastRpmUpdateMs = millis();
   }
   else
   {
@@ -4917,7 +5241,83 @@ void parseMafAirflow(const String &response)
   }
 }
 
-void parseObdResponse(const String &command, const String &response)
+// Last successful reading per live value, for OBD_VALUE_HOLD_MS.
+// Slots: 0 voltage (ATRV / 0142), 1 RPM, 2 speed, 3 coolant, 4 throttle,
+// 5 intake air, 6 MAF. 0 = no good reading yet.
+const int OBD_VALUE_SLOTS = 7;
+unsigned long obdValueLastGoodMs[OBD_VALUE_SLOTS] = {0};
+
+int obdValueSlot(const String &command)
+{
+  if (command == "ATRV" || command == "0142") return 0;
+  if (command == "010C") return 1;
+  if (command == "010D") return 2;
+  if (command == "0105") return 3;
+  if (command == "0111") return 4;
+  if (command == "010F") return 5;
+  if (command == "0110") return 6;
+  return -1;
+}
+
+bool *obdValueValidFlag(int slot)
+{
+  switch (slot)
+  {
+    case 0: return &hasLiveVoltage;
+    case 1: return &hasLiveRpm;
+    case 2: return &hasLiveSpeed;
+    case 3: return &hasLiveCoolantTemp;
+    case 4: return &hasLiveThrottle;
+    case 5: return &hasLiveIntakeAirTemp;
+    case 6: return &hasLiveMaf;
+  }
+  return nullptr;
+}
+
+void resetObdValueHold()
+{
+  for (int i = 0; i < OBD_VALUE_SLOTS; i++)
+  {
+    obdValueLastGoodMs[i] = 0;
+  }
+}
+
+// Parses one reply, then applies the miss hold: the parsers clear the value's
+// hasLive flag on a miss but leave the value itself alone, so if the last
+// good reading is recent enough the flag is simply set back and the gauge
+// keeps showing it.
+// Returns true when this reply gave a new reading (false on a miss, even if
+// the value is being held).
+bool parseObdResponse(const String &command, const String &response)
+{
+  parseObdResponseRaw(command, response);
+
+  int slot = obdValueSlot(command);
+  bool *valid = obdValueValidFlag(slot);
+
+  if (valid == nullptr)
+  {
+    return false;
+  }
+
+  unsigned long now = millis();
+
+  if (*valid)
+  {
+    obdValueLastGoodMs[slot] = now;
+    return true;
+  }
+
+  if (obdValueLastGoodMs[slot] != 0 &&
+      now - obdValueLastGoodMs[slot] < OBD_VALUE_HOLD_MS)
+  {
+    *valid = true;
+  }
+
+  return false;
+}
+
+void parseObdResponseRaw(const String &command, const String &response)
 {
   if (response.length() == 0)
   {
@@ -4965,21 +5365,36 @@ void parseObdResponse(const String &command, const String &response)
   }
 }
 
+// Gauge screens that don't show RPM themselves but would need it for the
+// shift alert. The alert is now only on All-In-One and RPM (which poll RPM
+// anyway), so no screen interleaves RPM; the other screens poll only their
+// own values. Return true for a screen here to bring the interleave back.
+bool screenNeedsRpmInterleave()
+{
+  return false;
+}
+
 String getCurrentGaugeObdCommand()
 {
+  if (screenNeedsRpmInterleave() && obdRpmInterleaveTurn) return "010C";
+
   if (currentScreen == SCREEN_BATTERY) return "ATRV";
   if (currentScreen == SCREEN_ALL_IN_ONE)
   {
-    switch (allInOnePollStep)
+    // Shift alert: only RPM is on screen, so poll nothing else.
+    if (shiftAlertActive) return "010C";
+
+    // RPM in slots 0 and 2.
+    if (allInOnePollStep % 2 == 0) return "010C";
+
+    // Slots 1 and 3: intake air when due, else speed / throttle.
+    if (allInOneIntakePollMs == 0 ||
+        millis() - allInOneIntakePollMs >= ALL_IN_ONE_INTAKE_INTERVAL)
     {
-      case 0: return "010C"; // RPM
-      case 1: return "010D"; // Speed
-      case 2: return "010C"; // RPM
-      case 3: return "0111"; // Throttle
-      case 4: return "010C"; // RPM
-      case 5: return "010F"; // Intake Air
-      default: return "010C";
+      return "010F";
     }
+
+    return allInOnePollStep == 1 ? "010D" : "0111";
   }
   if (currentScreen == SCREEN_RPM) return "010C";
   if (currentScreen == SCREEN_SPEED) return "010D";
@@ -4987,13 +5402,10 @@ String getCurrentGaugeObdCommand()
   if (currentScreen == SCREEN_THROTTLE) return "0111";
   if (currentScreen == SCREEN_INTAKE_AIR) return "010F";
   if (currentScreen == SCREEN_AIRFLOW) return "0110";
-  if (currentScreen == SCREEN_MPG)
+  // MPG and fuel (for the average MPG and range): speed and MAF in turn.
+  if (currentScreen == SCREEN_MPG || currentScreen == SCREEN_FUEL)
   {
     return mpgPollStep == 0 ? "010D" : "0110";
-  }
-  if (currentScreen == SCREEN_CHRONO)
-  {
-    return chronoPollStep == 0 ? "010D" : "0110";
   }
 
   return "";
@@ -5007,8 +5419,15 @@ unsigned long getCurrentGaugePollInterval(const String &command)
     return RPM_TURBO_INTERVAL;
   }
 
-  // All-In-One screen uses a short four-item batch cycle.
-  if (currentScreen == SCREEN_ALL_IN_ONE)
+  // All-In-One: back to back like the RPM page (next request as soon as the
+  // answer is in, 50 ms minimum), so RPM every other request stays fast.
+  if (RPM_TURBO_MODE && currentScreen == SCREEN_ALL_IN_ONE)
+  {
+    return RPM_TURBO_INTERVAL;
+  }
+
+  // Interleaved screens poll fast too, so RPM (shift alert) stays responsive.
+  if (currentScreen == SCREEN_ALL_IN_ONE || screenNeedsRpmInterleave())
   {
     return OBD_POLL_INTERVAL;
   }
@@ -5019,8 +5438,9 @@ unsigned long getCurrentGaugePollInterval(const String &command)
     return OBD_POLL_INTERVAL;
   }
 
-  // Temps and voltage do not need to update as fast.
-  return 350;
+  // Coolant, intake air and battery voltage change slowly: once a second
+  // (also one screen rebuild per second instead of three).
+  return 1000;
 }
 
 unsigned long getCurrentGaugeObdTimeout(const String &command)
@@ -5032,31 +5452,14 @@ unsigned long getCurrentGaugeObdTimeout(const String &command)
     return 600;
   }
 
-  if (command == "0142")
-  {
-    return 250;
-  }
-
-  // RPM Turbo Mode: shorter wait so stale/no-response packets do not lock the RPM gauge.
-  // All-In-One also uses this for the RPM-priority batch cycle.
-  if (RPM_TURBO_MODE && (currentScreen == SCREEN_RPM || currentScreen == SCREEN_ALL_IN_ONE) && command == "010C")
-  {
-    return RPM_TURBO_TIMEOUT;
-  }
-
-  // All-In-One screen keeps the four-value batch from feeling locked.
-  if (currentScreen == SCREEN_ALL_IN_ONE)
-  {
-    return 110;
-  }
-
-  // Fast-changing PIDs use a shorter wait so the UI/touch does not feel locked.
+  // Polling runs on core 0, so these waits never block the UI. On time
+  // answers return early; see OBD_FAST_TIMEOUT.
   if (command == "010C" || command == "010D" || command == "0111" || command == "0110")
   {
-    return 110;
+    return OBD_FAST_TIMEOUT;
   }
 
-  return 180;
+  return OBD_SLOW_TIMEOUT;   // coolant, intake air, 0142
 }
 
 void pollObdLiveData()
@@ -5072,20 +5475,19 @@ void pollObdLiveData()
     return;
   }
 
-  // Touch/swipe has priority over live data. This prevents the BLE OBD wait
-  // loop from making the gauge feel locked while connected.
+  // Runs on core 0 (obdPollTask). The UI has its own core, so polling no
+  // longer pauses while the user touches or swipes.
   unsigned long now = millis();
-  if (touchActive || pendingTouchRelease ||
-      (now - lastUserTouchActivityTime < OBD_TOUCH_PAUSE_TIME))
+
+  if (obdLinkLost)
   {
-    return;
+    return;   // waiting for loop() to run the disconnect cleanup
   }
 
   if (bleClient == nullptr || !bleClient->isConnected())
   {
     Serial.println("BLE disconnected during OBD poll");
-    disconnectBle();
-    redrawUI();
+    obdLinkLost = true;   // loop() calls disconnectBle() + redrawUI() on core 1
     return;
   }
 
@@ -5112,16 +5514,22 @@ void pollObdLiveData()
     return;
   }
 
-  parseObdResponse(command, response);
+  bool freshReading = parseObdResponse(command, response);
 
-  if (currentScreen == SCREEN_MPG)
+  bool wasRpmInterleave = screenNeedsRpmInterleave() && obdRpmInterleaveTurn;
+
+  if (screenNeedsRpmInterleave())
   {
-    updateAverageMpg();
+    obdRpmInterleaveTurn = !obdRpmInterleaveTurn;
   }
+
+  // Average MPG is accumulated in loop() on core 1, because it saves to
+  // Preferences, which the UI also uses.
 
   // Battery fallback: some BLE OBD adapters do not answer ATRV reliably.
   // If ATRV fails, try standard PID 0142 control module voltage.
-  if (currentScreen == SCREEN_BATTERY && command == "ATRV" && !hasLiveVoltage)
+  // (freshReading, not hasLiveVoltage: the miss hold may keep that true.)
+  if (currentScreen == SCREEN_BATTERY && command == "ATRV" && !freshReading)
   {
     String fallbackResponse = sendObdCommand("0142", getCurrentGaugeObdTimeout("0142"));
 
@@ -5131,26 +5539,455 @@ void pollObdLiveData()
     }
   }
 
-  if (currentScreen == SCREEN_MPG)
+  // MPG and fuel alternate speed and MAF; RPM turns don't count.
+  if ((currentScreen == SCREEN_MPG || currentScreen == SCREEN_FUEL) && !wasRpmInterleave)
   {
     mpgPollStep = mpgPollStep == 0 ? 1 : 0;
   }
 
   if (currentScreen == SCREEN_ALL_IN_ONE)
   {
-    allInOnePollStep++;
-    if (allInOnePollStep > 5)
+    if (command == "010F")
     {
-      allInOnePollStep = 0;
+      allInOneIntakePollMs = millis();
+    }
+
+    // RPM in an odd slot means the shift alert forced it: keep the rotation
+    // where it is, so speed / throttle resume right after the alert.
+    bool alertRpm = command == "010C" && allInOnePollStep % 2 == 1;
+
+    if (!alertRpm)
+    {
+      allInOnePollStep = (allInOnePollStep + 1) % 4;
     }
   }
 
-  if (currentScreen == SCREEN_CHRONO)
+  obdLiveDataChanged = true;   // loop() redraws on core 1
+}
+
+// =====================================================
+// CAN sniff (debug, Serial Monitor)
+// =====================================================
+//
+// Listens to all CAN traffic on the OBD port for a few seconds and prints a
+// summary per message ID, to find which message carries a value the car does
+// not offer as a standard PID (e.g. headlights / dash dimmer on the ND).
+//
+// Type in the Serial Monitor (115200, line ending "Newline" or "Both"):
+//   sniff <seconds> <label> [id=<filter>]
+//   e.g.  sniff 10 lights_off
+//         sniff 10 lights_on
+//         sniff 15 dimmer id=4XX     (only IDs 400-4FF; X = any hex digit)
+//
+// While it runs, normal polling is paused (gauges hold, then show "--").
+// The adapter can only pass on part of a busy bus over BLE; when its buffer
+// fills (BUFFER FULL) monitoring is restarted, so a longer run sees more.
+// Use id= to narrow it down once a candidate range is known.
+
+const int CAN_SNIFF_MAX_IDS = 160;
+const int CAN_SNIFF_MAX_SECONDS = 60;
+
+struct CanSniffEntry
+{
+  uint32_t id;
+  uint32_t count;
+  uint8_t len;
+  uint8_t first[8];
+  uint8_t last[8];
+  uint8_t changedMask;   // bit n = byte n changed during the run
+};
+
+CanSniffEntry canSniffEntries[CAN_SNIFF_MAX_IDS];
+int canSniffEntryCount = 0;
+uint32_t canSniffDroppedIds = 0;   // frames from IDs past CAN_SNIFF_MAX_IDS
+
+// Set by loop() (core 1), run by the poll task (core 0). The label and
+// filter are written before canSniffRequestSec, which starts the run.
+volatile int canSniffRequestSec = 0;
+char canSniffLabel[32] = "";
+char canSniffFilter[12] = "";
+
+int hexDigitValue(char c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+// One monitor line with headers and spaces on, CAF off:
+//   "4B0 00 00 00 00 27 10 00 00"   (11-bit)  or 29-bit "18 DA F1 10 ..."
+// Only 11-bit lines are counted (the ND's HS-CAN uses 11-bit IDs).
+void canSniffParseLine(const String &line)
+{
+  if (line.length() < 3) return;
+
+  int pos = 0;
+  int n = line.length();
+
+  // ID: exactly 3 hex digits followed by a space or the end.
+  uint32_t id = 0;
+  for (int i = 0; i < 3; i++)
   {
-    chronoPollStep = chronoPollStep == 0 ? 1 : 0;
+    int v = hexDigitValue(line[i]);
+    if (v < 0) return;
+    id = (id << 4) | v;
+  }
+  pos = 3;
+  if (pos < n && line[pos] != ' ') return;
+
+  uint8_t data[8];
+  uint8_t len = 0;
+
+  while (pos < n && len < 8)
+  {
+    while (pos < n && line[pos] == ' ') pos++;
+    if (pos + 1 >= n) break;
+
+    int hi = hexDigitValue(line[pos]);
+    int lo = hexDigitValue(line[pos + 1]);
+    if (hi < 0 || lo < 0) break;   // e.g. "<DATA ERROR"
+
+    data[len++] = (uint8_t)((hi << 4) | lo);
+    pos += 2;
   }
 
-  redrawUI();
+  CanSniffEntry *entry = nullptr;
+  for (int i = 0; i < canSniffEntryCount; i++)
+  {
+    if (canSniffEntries[i].id == id)
+    {
+      entry = &canSniffEntries[i];
+      break;
+    }
+  }
+
+  if (entry == nullptr)
+  {
+    if (canSniffEntryCount >= CAN_SNIFF_MAX_IDS)
+    {
+      canSniffDroppedIds++;
+      return;
+    }
+
+    entry = &canSniffEntries[canSniffEntryCount++];
+    entry->id = id;
+    entry->count = 0;
+    entry->len = len;
+    entry->changedMask = 0;
+    memcpy(entry->first, data, len);
+    memcpy(entry->last, data, len);
+  }
+
+  for (int b = 0; b < len && b < entry->len; b++)
+  {
+    if (data[b] != entry->last[b]) entry->changedMask |= (1 << b);
+  }
+
+  memcpy(entry->last, data, len);
+  entry->len = len;
+  entry->count++;
+}
+
+// Moves what has arrived out of obdRxBuffer (under its lock).
+String obdRxTake()
+{
+  obdRxLock();
+  String chunk = obdRxBuffer;
+  obdRxBuffer = "";
+  obdRxUnlock();
+  return chunk;
+}
+
+void printHexByte(uint8_t b)
+{
+  if (b < 0x10) Serial.print('0');
+  Serial.print(b, HEX);
+}
+
+void printCanSniffBytes(const uint8_t *data, uint8_t len)
+{
+  for (int b = 0; b < 8; b++)
+  {
+    if (b < len) printHexByte(data[b]);
+    else Serial.print("  ");
+    if (b < 7) Serial.print(' ');
+  }
+}
+
+// Runs on core 0 inside the poll task's link guard, so nothing else uses the
+// adapter meanwhile.
+void runCanSniff(int seconds)
+{
+  Serial.println();
+  Serial.print("=== CAN SNIFF '");
+  Serial.print(canSniffLabel);
+  Serial.print("' ");
+  Serial.print(seconds);
+  Serial.print(" s");
+  if (canSniffFilter[0] != '\0')
+  {
+    Serial.print(" filter ");
+    Serial.print(canSniffFilter);
+  }
+  Serial.println(" ===");
+
+  canSniffEntryCount = 0;
+  canSniffDroppedIds = 0;
+
+  sendObdCommand("ATH1", 300);    // show the CAN ID
+  sendObdCommand("ATS1", 300);    // spaces between bytes
+  sendObdCommand("ATCAF0", 300);  // raw 8 data bytes, no ISO-TP formatting
+  if (canSniffFilter[0] != '\0')
+  {
+    sendObdCommand(String("ATCRA") + canSniffFilter, 300);
+  }
+
+  unsigned long start = millis();
+  unsigned long durationMs = (unsigned long)seconds * 1000UL;
+  uint32_t lines = 0;
+  int restarts = 0;
+  String pending = "";
+
+  clearObdRxBuffer();
+  sendObdCommandRaw("ATMA");
+
+  while (millis() - start < durationMs && bleConnected)
+  {
+    vTaskDelay(pdMS_TO_TICKS(5));
+
+    pending += obdRxTake();
+
+    int cut;
+    while ((cut = pending.indexOf('\r')) >= 0)
+    {
+      String line = pending.substring(0, cut);
+      pending.remove(0, cut + 1);
+      line.trim();
+
+      if (line.length() == 0) continue;
+
+      if (line.indexOf('>') >= 0 || line.startsWith("BUFFER FULL") ||
+          line.startsWith("STOPPED") || line.startsWith("CAN ERROR"))
+      {
+        continue;
+      }
+
+      canSniffParseLine(line);
+      lines++;
+    }
+
+    // The adapter stopped (buffer full, error): its prompt is back. Restart.
+    if (pending.indexOf('>') >= 0)
+    {
+      pending = "";
+      restarts++;
+      clearObdRxBuffer();
+      sendObdCommandRaw("ATMA");
+    }
+
+    // A line that never ends is junk; don't let it grow forever.
+    if (pending.length() > 256) pending = "";
+  }
+
+  // Any character stops monitoring; wait for the prompt, then restore.
+  sendObdCommandRaw("");
+  unsigned long stopStart = millis();
+  while (millis() - stopStart < 1000 && !obdRxHasPrompt())
+  {
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  clearObdRxBuffer();
+
+  if (canSniffFilter[0] != '\0')
+  {
+    sendObdCommand("ATCRA", 300);   // no argument = filter off
+  }
+  sendObdCommand("ATCAF1", 300);
+  sendObdCommand("ATS0", 300);
+  sendObdCommand("ATH0", 300);
+
+  // Sort by ID for easy comparison between runs.
+  for (int i = 1; i < canSniffEntryCount; i++)
+  {
+    CanSniffEntry key = canSniffEntries[i];
+    int j = i - 1;
+    while (j >= 0 && canSniffEntries[j].id > key.id)
+    {
+      canSniffEntries[j + 1] = canSniffEntries[j];
+      j--;
+    }
+    canSniffEntries[j + 1] = key;
+  }
+
+  Serial.print("--- '");
+  Serial.print(canSniffLabel);
+  Serial.print("': ");
+  Serial.print(lines);
+  Serial.print(" frames, ");
+  Serial.print(canSniffEntryCount);
+  Serial.print(" IDs, ");
+  Serial.print(restarts);
+  Serial.println(" restarts (buffer full)");
+  if (canSniffDroppedIds > 0)
+  {
+    Serial.print("--- ");
+    Serial.print(canSniffDroppedIds);
+    Serial.println(" frames from extra IDs not counted (table full)");
+  }
+  Serial.println("ID   count  last data                changed  first data");
+
+  for (int i = 0; i < canSniffEntryCount; i++)
+  {
+    const CanSniffEntry &e = canSniffEntries[i];
+    char head[20];
+    snprintf(head, sizeof(head), "%03lX %6lu  ", (unsigned long)e.id, (unsigned long)e.count);
+    Serial.print(head);
+    printCanSniffBytes(e.last, e.len);
+    Serial.print("  ");
+    for (int b = 0; b < 8; b++)
+    {
+      Serial.print(b < e.len ? ((e.changedMask & (1 << b)) ? '*' : '.') : ' ');
+    }
+    Serial.print(' ');
+    printCanSniffBytes(e.first, e.len);
+    Serial.println();
+  }
+
+  Serial.println("=== END CAN SNIFF ===");
+  Serial.println();
+}
+
+// Core 0, inside the link guard: run a requested sniff once the link is up.
+void pollCanSniff()
+{
+  int seconds = canSniffRequestSec;
+  if (seconds <= 0) return;
+
+  canSniffRequestSec = 0;
+
+  if (!bleConnected || !obdReady || !obdInitDone)
+  {
+    Serial.println("sniff: not connected to the OBD adapter");
+    return;
+  }
+
+  runCanSniff(seconds);
+}
+
+// Core 1 (loop): reads Serial Monitor commands.
+void handleSerialCommands()
+{
+  static String serialLine = "";
+
+  while (Serial.available() > 0)
+  {
+    char c = (char)Serial.read();
+
+    if (c != '\n' && c != '\r')
+    {
+      if (serialLine.length() < 80) serialLine += c;
+      continue;
+    }
+
+    String cmd = serialLine;
+    serialLine = "";
+    cmd.trim();
+    if (cmd.length() == 0) continue;
+
+    if (!cmd.startsWith("sniff"))
+    {
+      Serial.print("Unknown command: ");
+      Serial.println(cmd);
+      Serial.println("Usage: sniff <seconds> <label> [id=<filter, e.g. 4XX>]");
+      continue;
+    }
+
+    if (canSniffRequestSec > 0)
+    {
+      Serial.println("sniff: one is already waiting to start");
+      continue;
+    }
+
+    // sniff <seconds> <label> [id=<filter>]
+    int seconds = 10;
+    String label = "";
+    String filter = "";
+    String rest = cmd.substring(5);
+    rest.trim();
+
+    while (rest.length() > 0)
+    {
+      int space = rest.indexOf(' ');
+      String token = space < 0 ? rest : rest.substring(0, space);
+      rest = space < 0 ? "" : rest.substring(space + 1);
+      rest.trim();
+
+      if (token.startsWith("id="))
+      {
+        filter = token.substring(3);
+        filter.toUpperCase();
+      }
+      else if (token.toInt() > 0 && label.length() == 0 && filter.length() == 0)
+      {
+        seconds = token.toInt();
+      }
+      else
+      {
+        if (label.length() > 0) label += "_";
+        label += token;
+      }
+    }
+
+    seconds = constrain(seconds, 1, CAN_SNIFF_MAX_SECONDS);
+    if (label.length() == 0) label = "run";
+
+    bool filterOk = filter.length() == 3;
+    for (unsigned int i = 0; i < filter.length(); i++)
+    {
+      char f = filter[i];
+      if (hexDigitValue(f) < 0 && f != 'X') filterOk = false;
+    }
+    if (filter.length() > 0 && !filterOk)
+    {
+      Serial.println("sniff: id= takes 3 characters, hex digits or X (e.g. id=4XX)");
+      continue;
+    }
+
+    strncpy(canSniffLabel, label.c_str(), sizeof(canSniffLabel) - 1);
+    canSniffLabel[sizeof(canSniffLabel) - 1] = '\0';
+    strncpy(canSniffFilter, filter.c_str(), sizeof(canSniffFilter) - 1);
+    canSniffFilter[sizeof(canSniffFilter) - 1] = '\0';
+    canSniffRequestSec = seconds;   // last: this starts it
+
+    Serial.print("sniff: starting '");
+    Serial.print(label);
+    Serial.print("' for ");
+    Serial.print(seconds);
+    Serial.println(" s");
+  }
+}
+
+// Core 0 task: owns live-data and TPMS polling once a link is up.
+void obdPollTask(void *param)
+{
+  for (;;)
+  {
+    {
+      ObdLinkGuard linkGuard;
+
+      // TPMS debug manages its own CAN header.
+      // Run it before normal polling so 7DF is restored immediately when leaving.
+      pollCanSniff();      // Serial "sniff" command (debug), runs alone
+      pollTpmsDebug();
+      pollFuelLevel();     // fuel screen: level every 10 s (header 0x720 and back)
+      pollObdLiveData();
+    }
+
+    // Gives core 1 a window to take the link for connect/disconnect,
+    // and lets core 0's idle task feed the watchdog.
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
 }
 
 void showBleMenu()
@@ -5162,7 +5999,7 @@ void showBleMenu()
   uint32_t highlight = getRingHighlightColor(mode);
   uint32_t inner = getRingInnerColor(mode);
 
-  createLabel(contentLayer, "BLE MENU", &Xolonium_pn4D24pt7b, highlight, 0, -135);
+  createLabel(contentLayer, "BLE MENU", &Xolonium_pn4D32pt7b, highlight, 0, -150);
 
   if (bleMenuState == BLE_MENU_CONNECTING)
   {
@@ -5180,13 +6017,12 @@ void showBleMenu()
 
   if (bleMenuState == BLE_MENU_SELECT)
   {
-    createLabel(contentLayer, "SELECT DEVICE", &Xolonium_pn4D18pt7b, 0xFFFFFF, 0, -98);
+    // One device at a time: PREV / CONNECT / NEXT, BACK below. Devices are
+    // in scan order (most likely OBD adapter first, see scoreBleDevice).
+    createLabel(contentLayer, "SELECT DEVICE", &Xolonium_pn4D24pt7b, 0xFFFFFF, 0, -110);
 
-    // Scan results use a 2x2 circle layout:
-    // 1 / 2 on the top row, 3 / BACK on the bottom row.
-    const int circleSize = 76;
-    const int deviceX[3] = {150, 316, 150};
-    const int deviceY[3] = {195, 195, 315};
+    const int circleSize = 68;
+    const int labelOffsetY = 50;
 
     if (bleResultCount == 0)
     {
@@ -5194,45 +6030,52 @@ void showBleMenu()
     }
     else
     {
-      for (int i = 0; i < bleResultCount && i < 3; i++)
+      if (bleSelectIndex < 0 || bleSelectIndex >= bleResultCount)
       {
-        char numberText[4];
-        snprintf(numberText, sizeof(numberText), "%d", i + 1);
-
-        String shortName = shortenBleName(bleResults[i].name, 9);
-
-        createCircleButtonCustom(
-          contentLayer,
-          numberText,
-          shortName.c_str(),
-          deviceX[i],
-          deviceY[i],
-          circleSize,
-          56,
-          &Xolonium_pn4D24pt7b,
-          &Xolonium_pn4D18pt7b,
-          highlight,
-          highlight,
-          0xFFFFFF
-        );
+        bleSelectIndex = 0;
       }
+
+      const BleCandidate &device = bleResults[bleSelectIndex];
+
+      // Unnamed devices show their address instead.
+      if (device.name == "UNKNOWN")
+      {
+        createLabel(contentLayer, device.address.c_str(), &Xolonium_pn4D18pt7b, 0xFFFFFF, 0, -72);
+      }
+      else
+      {
+        String name = shortenBleName(device.name, 16);
+        createLabel(contentLayer, name.c_str(), &Xolonium_pn4D24pt7b, 0xFFFFFF, 0, -72);
+      }
+
+      // Position in the list and signal strength.
+      char detailText[32];
+      snprintf(detailText, sizeof(detailText), "%d / %d    %d dBm",
+               bleSelectIndex + 1, bleResultCount, device.rssi);
+      createLabel(contentLayer, detailText, &Xolonium_pn4D18pt7b, 0xAAAAAA, 0, -42);
+
+      // PREV / NEXT are grey when there is only one device.
+      const bool canStep = bleResultCount > 1;
+      const uint32_t stepColor = canStep ? main : 0x444444;
+      const uint32_t stepLabelColor = canStep ? main : 0x666666;
+
+      createCircleButtonCustom(contentLayer, "P", "PREV", BLE_SELECT_PREV_X, BLE_SELECT_ROW_Y,
+                               circleSize, labelOffsetY,
+                               &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                               stepColor, stepLabelColor, canStep ? 0xFFFFFF : 0x888888);
+      createCircleButtonCustom(contentLayer, "C", "CONNECT", BLE_SELECT_CONNECT_X, BLE_SELECT_ROW_Y,
+                               circleSize, labelOffsetY,
+                               &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                               highlight, highlight, 0xFFFFFF);
+      createCircleButtonCustom(contentLayer, "N", "NEXT", BLE_SELECT_NEXT_X, BLE_SELECT_ROW_Y,
+                               circleSize, labelOffsetY,
+                               &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                               stepColor, stepLabelColor, canStep ? 0xFFFFFF : 0x888888);
     }
 
-    // Fourth circle is BACK in the bottom-right position.
-    createCircleButtonCustom(
-      contentLayer,
-      "B",
-      "BACK",
-      316,
-      315,
-      circleSize,
-      56,
-      &Xolonium_pn4D24pt7b,
-      &Xolonium_pn4D18pt7b,
-      inner,
-      inner,
-      0xFFFFFF
-    );
+    createCircleButtonCustom(contentLayer, "B", "BACK", BLE_SELECT_BACK_X, BLE_SELECT_BACK_Y,
+                             circleSize, labelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, inner, inner, 0xFFFFFF);
     return;
   }
 
@@ -5270,113 +6113,608 @@ void showShiftSettings()
 
   createLabel(contentLayer, "SHIFT SETUP", &Xolonium_pn4D24pt7b, highlight, 0, -135);
 
-  char stepText[20];
-  snprintf(stepText, sizeof(stepText), "STEP %d", selectedShiftStep);
+  bool editingShift = shiftEditField == SHIFT_EDIT_SHIFT;
 
-  createLabel(contentLayer, stepText, &Xolonium_pn4D24pt7b, main, 0, -105);
+  char shiftText[24];
+  snprintf(shiftText, sizeof(shiftText), "SHIFT %d", shiftRpm);
+  createLabel(contentLayer, shiftText, &Xolonium_pn4D24pt7b, editingShift ? 0xFFFFFF : 0x666666, 0, -95);
 
-  char rpmText[24];
-  snprintf(rpmText, sizeof(rpmText), "%d RPM", shiftLightRpm[selectedShiftStep]);
+  char startText[24];
+  snprintf(startText, sizeof(startText), "LIGHTS %d", shiftLightStartRpm);
+  createLabel(contentLayer, startText, &Xolonium_pn4D24pt7b, editingShift ? 0x666666 : 0xFFFFFF, 0, -55);
 
-  createLabel(contentLayer, rpmText, &Xolonium_pn4D32pt7b, getShiftLightColor(selectedShiftStep), 0, -60);
+  // Preview on the same 32-dot arc as the RPM screen:
+  // all dots at the shift point, only the first pair at the lights-start point.
+  drawShiftLights(editingShift ? shiftRpm : shiftLightStartRpm, true, SHIFT_ARC_WIDE);
 
-  drawShiftLights(shiftLightRpm[selectedShiftStep], true);
-
-  // 3x2 circular shift setup menu
-  // Top row: LESS / NEXT / MORE
-  // Bottom row: SAVE / PREV / BACK
+  // Top row: LESS / NEXT (switch value) / MORE
+  // Bottom row: SAVE / BACK, pulled in toward the center so they stay clear
+  // of the lowest dots of the 270-degree arc.
   const int shiftCircleSize = 68;
   const int shiftLabelOffsetY = 50;
 
-  createCircleButtonCustom(
-    contentLayer,
-    "-",
-    "LESS",
-    120,
-    225,
-    shiftCircleSize,
-    shiftLabelOffsetY,
-    &Xolonium_pn4D24pt7b,
-    &Xolonium_pn4D18pt7b,
-    0x777777,
-    0xAAAAAA,
-    0xFFFFFF
-  );
+  createCircleButtonCustom(contentLayer, "-", "LESS", 120, 250, shiftCircleSize, shiftLabelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x777777, 0xAAAAAA, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "N", "NEXT", 233, 250, shiftCircleSize, shiftLabelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, highlight, highlight, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "+", "MORE", 346, 250, shiftCircleSize, shiftLabelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, main, main, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "S", "SAVE", 176, 355, shiftCircleSize, shiftLabelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x00FF80, 0x00FF80, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "B", "BACK", 290, 355, shiftCircleSize, shiftLabelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, inner, inner, 0xFFFFFF);
+}
 
-  createCircleButtonCustom(
-    contentLayer,
-    "N",
-    "NEXT",
-    233,
-    225,
-    shiftCircleSize,
-    shiftLabelOffsetY,
-    &Xolonium_pn4D24pt7b,
-    &Xolonium_pn4D18pt7b,
-    highlight,
-    highlight,
-    0xFFFFFF
-  );
+// =====================================================
+// Settings Screen
+// =====================================================
 
-  createCircleButtonCustom(
-    contentLayer,
-    "+",
-    "MORE",
-    346,
-    225,
-    shiftCircleSize,
-    shiftLabelOffsetY,
-    &Xolonium_pn4D24pt7b,
-    &Xolonium_pn4D18pt7b,
-    main,
-    main,
-    0xFFFFFF
-  );
+void openSettings()
+{
+  bleMenuState = BLE_MENU_MAIN;
+  currentScreen = SCREEN_SETTINGS;
+  redrawUI();
+}
 
-  createCircleButtonCustom(
-    contentLayer,
-    "S",
-    "SAVE",
-    120,
-    330,
-    shiftCircleSize,
-    shiftLabelOffsetY,
-    &Xolonium_pn4D24pt7b,
-    &Xolonium_pn4D18pt7b,
-    0x00FF80,
-    0x00FF80,
-    0xFFFFFF
-  );
+// Settings page button centers (screen pixels). Rows 1-2 use the LEFT /
+// CENTER / RIGHT columns; row 3 has two buttons centered under ROTATE.
+const int SETTINGS_COL_LEFT_X       = 123;
+const int SETTINGS_COL_CENTER_X     = 233;
+const int SETTINGS_COL_RIGHT_X      = 343;
+const int SETTINGS_ROW1_Y           = 125;
+const int SETTINGS_ROW2_Y           = 235;
+const int SETTINGS_ROW3_Y           = 345;
+const int SETTINGS_ROW3_LEFT_X      = 178;   // center - 55
+const int SETTINGS_ROW3_RIGHT_X     = 288;   // center + 55
 
-  createCircleButtonCustom(
-    contentLayer,
-    "P",
-    "PREV",
-    233,
-    330,
-    shiftCircleSize,
-    shiftLabelOffsetY,
-    &Xolonium_pn4D24pt7b,
-    &Xolonium_pn4D18pt7b,
-    inner,
-    inner,
-    0xFFFFFF
-  );
+void showSettings()
+{
+  clearLayer(contentLayer);
 
-  createCircleButtonCustom(
-    contentLayer,
-    "B",
-    "BACK",
-    346,
-    330,
-    shiftCircleSize,
-    shiftLabelOffsetY,
-    &Xolonium_pn4D24pt7b,
-    &Xolonium_pn4D18pt7b,
-    0x777777,
-    0xAAAAAA,
-    0xFFFFFF
-  );
+  // Neutral page: white title and white buttons, independent of the ring
+  // color. Only BLE (blue = connected), DEMO and LATENCY (green = on) light up, so
+  // their state reads at a glance. Grey is kept for a button that really is
+  // unavailable (DEMO while a car is connected).
+  const uint32_t BTN_WHITE    = 0xFFFFFF;
+  const uint32_t BTN_DISABLED = 0x555555;
+
+  // No ring on this page (see drawRings) and no connection status line (the
+  // BLE button's color shows it), so the title sits higher and there is room
+  // for a third row of buttons.
+  createLabel(contentLayer, "SETTINGS", &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, -175);
+
+  // 3 rows, 110 px apart. Rows 1-2 are 3 wide with ROTATE at the screen
+  // center; row 3 is a centered pair.
+  //   Row 1: BLE     / SHIFT  / SCREENS
+  //   Row 2: BATTERY / ROTATE / UNITS
+  //   Row 3:   LATENCY / DEMO
+  // Touch areas in handleTap use these centers (x - 44, y - 37, 88 x 92).
+  const int circleSize = 68;
+  const int labelOffsetY = 50;
+
+  // BLE: blue when connected to the adapter, white when not.
+  if (bleConnected)
+  {
+    createCircleButtonCustom(contentLayer, "B", "BLE", SETTINGS_COL_LEFT_X, SETTINGS_ROW1_Y,
+                             circleSize, labelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x0080FF, 0x0080FF, 0xFFFFFF);
+  }
+  else 
+  {
+    createCircleButtonCustom(contentLayer, "B", "BLE", SETTINGS_COL_LEFT_X, SETTINGS_ROW1_Y,
+                             circleSize, labelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, BTN_WHITE, BTN_WHITE, 0xFFFFFF);
+  }
+  createCircleButtonCustom(contentLayer, "S", "SHIFT",   SETTINGS_COL_CENTER_X, SETTINGS_ROW1_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, BTN_WHITE, BTN_WHITE, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "G", "SCREENS", SETTINGS_COL_RIGHT_X,  SETTINGS_ROW1_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, BTN_WHITE, BTN_WHITE, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "R", "ROTATE",  SETTINGS_COL_CENTER_X, SETTINGS_ROW2_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, BTN_WHITE, BTN_WHITE, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "U", "UNITS",   SETTINGS_COL_RIGHT_X,  SETTINGS_ROW2_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, BTN_WHITE, BTN_WHITE, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "V", "BATTERY", SETTINGS_COL_LEFT_X, SETTINGS_ROW2_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, BTN_WHITE, BTN_WHITE, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "L", "LATENCY", SETTINGS_ROW3_LEFT_X, SETTINGS_ROW3_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                           showObdLatency ? 0x00FF80 : BTN_WHITE,
+                           showObdLatency ? 0x00FF80 : BTN_WHITE, 0xFFFFFF);
+                           
+  // DEMO: green when demo mode is on, white when off. With a car connected
+  // demo mode is not available, so the whole button is grey (disabled).
+  if (demoMode)
+  {
+    createCircleButtonCustom(contentLayer, "8", "DEMO", SETTINGS_ROW3_RIGHT_X, SETTINGS_ROW3_Y,
+                             circleSize, labelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x00FF80, 0x00FF80, 0xFFFFFF);
+  }
+  else
+  {
+    createCircleButtonCustom(contentLayer, "8", "DEMO", SETTINGS_ROW3_RIGHT_X, SETTINGS_ROW3_Y,
+                             circleSize, labelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                             bleConnected ? BTN_DISABLED : BTN_WHITE,
+                             bleConnected ? BTN_DISABLED : BTN_WHITE,
+                             bleConnected ? BTN_DISABLED : 0xFFFFFF);
+  }
+}
+
+// =====================================================
+// Battery Setup (Settings -> BATTERY: battery type)
+// =====================================================
+
+// Button centers (screen pixels): the three types in a row, BACK below.
+// Touch areas in handleTap: x - 44, y - 37, 88 x 92.
+const int BATTERY_SETUP_TYPE_X[BATTERY_TYPE_COUNT] = {120, 233, 346};
+const int BATTERY_SETUP_ROW_Y  = 225;
+const int BATTERY_SETUP_BACK_X = 233;
+const int BATTERY_SETUP_BACK_Y = 330;
+
+void showBatterySetup()
+{
+  clearLayer(contentLayer);
+
+  int mode = getCurrentRingColor();
+  uint32_t main = getRingMainColor(mode);
+  uint32_t highlight = getRingHighlightColor(mode);
+
+  const int type = validBatteryType();
+
+  createLabel(contentLayer, "BATTERY TYPE", &Xolonium_pn4D24pt7b, highlight, 0, -135);
+  createLabel(contentLayer, BATTERY_TYPE_NAMES[type], &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, -95);
+
+  // Resting voltage for a full gauge (4 bars), as a reminder.
+  char fullText[24];
+  snprintf(fullText, sizeof(fullText), "FULL AT %.1f V", BATTERY_BAR_VOLTS[type][3]);
+  createLabel(contentLayer, fullText, &Xolonium_pn4D18pt7b, 0xAAAAAA, 0, -58);
+
+  // The selected type is green; tapping another selects it (saved right away).
+  const char *letters[BATTERY_TYPE_COUNT] = {"L", "A", "Li"};
+  const int circleSize = 68;
+  const int labelOffsetY = 50;
+
+  for (int i = 0; i < BATTERY_TYPE_COUNT; i++)
+  {
+    bool selected = i == type;
+    createCircleButtonCustom(contentLayer, letters[i], BATTERY_TYPE_NAMES[i],
+                             BATTERY_SETUP_TYPE_X[i], BATTERY_SETUP_ROW_Y,
+                             circleSize, labelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                             selected ? 0x00FF80 : 0x777777,
+                             selected ? 0x00FF80 : 0xAAAAAA,
+                             0xFFFFFF);
+  }
+
+  createCircleButtonCustom(contentLayer, "B", "BACK", BATTERY_SETUP_BACK_X, BATTERY_SETUP_BACK_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, main, main, 0xFFFFFF);
+}
+
+// =====================================================
+// Screens Setup (choose which gauges are in the rotation)
+// =====================================================
+
+const char *getUnitsItemName(int item)
+{
+  switch (item)
+  {
+    case UNITS_ITEM_SPEED:   return "SPEED";
+    case UNITS_ITEM_TEMP:    return "TEMPERATURE";
+    case UNITS_ITEM_FUEL:    return "FUEL ECONOMY";
+    case UNITS_ITEM_TIRE:    return "TIRE PRESSURE";
+    case UNITS_ITEM_AIRFLOW: return "AIRFLOW";
+    case UNITS_ITEM_FUEL_LEVEL: return "FUEL LEVEL";
+  }
+  return "";
+}
+
+const char *getUnitsItemValue(int item)
+{
+  switch (item)
+  {
+    case UNITS_ITEM_SPEED:
+      return speedUnitMode == SPEED_UNIT_KPH ? "KPH" : "MPH";
+    case UNITS_ITEM_TEMP:
+      return intakeAirUnitMode == TEMP_UNIT_C ? "\xC2\xB0" "C" : "\xC2\xB0" "F";
+    case UNITS_ITEM_FUEL:
+      return mpgUnitMode == MPG_UNIT_L_PER_100KM ? "L/100km" : "MPG";
+    case UNITS_ITEM_TIRE:
+      return tpmsUnitMode == TPMS_UNIT_KPA ? "kPa" :
+             tpmsUnitMode == TPMS_UNIT_BAR ? "BAR" : "PSI";
+    case UNITS_ITEM_AIRFLOW:
+      return airflowUnitMode == AIRFLOW_UNIT_LPS ? "L/s" : "g/s";
+    case UNITS_ITEM_FUEL_LEVEL:
+      return fuelLevelUnitMode == FUEL_LEVEL_UNIT_L ? "LITERS" : "GALLONS";
+  }
+  return "";
+}
+
+// Switch the unit of one quantity and save it right away.
+void cycleUnitsItem(int item)
+{
+  switch (item)
+  {
+    case UNITS_ITEM_SPEED:
+      speedUnitMode = speedUnitMode == SPEED_UNIT_MPH ? SPEED_UNIT_KPH : SPEED_UNIT_MPH;
+      saveSpeedSettings();
+      break;
+
+    case UNITS_ITEM_TEMP:
+      // One setting for coolant and intake air.
+      intakeAirUnitMode = intakeAirUnitMode == TEMP_UNIT_F ? TEMP_UNIT_C : TEMP_UNIT_F;
+      coolantUnitMode = intakeAirUnitMode;
+      saveIntakeAirUnitSettings();
+      saveCoolantUnitSettings();
+      break;
+
+    case UNITS_ITEM_FUEL:
+      mpgUnitMode = mpgUnitMode == MPG_UNIT_MPG ? MPG_UNIT_L_PER_100KM : MPG_UNIT_MPG;
+      saveMpgUnitSettings();
+      break;
+
+    case UNITS_ITEM_TIRE:
+      if (tpmsUnitMode == TPMS_UNIT_PSI)
+      {
+        tpmsUnitMode = TPMS_UNIT_KPA;
+      }
+      else if (tpmsUnitMode == TPMS_UNIT_KPA)
+      {
+        tpmsUnitMode = TPMS_UNIT_BAR;
+      }
+      else
+      {
+        tpmsUnitMode = TPMS_UNIT_PSI;
+      }
+      saveTpmsUnitSettings();
+      break;
+
+    case UNITS_ITEM_AIRFLOW:
+      airflowUnitMode = airflowUnitMode == AIRFLOW_UNIT_GPS ? AIRFLOW_UNIT_LPS : AIRFLOW_UNIT_GPS;
+      saveAirflowUnitSettings();
+      break;
+
+    case UNITS_ITEM_FUEL_LEVEL:
+      fuelLevelUnitMode = fuelLevelUnitMode == FUEL_LEVEL_UNIT_GAL ? FUEL_LEVEL_UNIT_L : FUEL_LEVEL_UNIT_GAL;
+      saveFuelLevelUnitSettings();
+      break;
+  }
+
+  Serial.print("Units: ");
+  Serial.print(getUnitsItemName(item));
+  Serial.print(" = ");
+  Serial.println(getUnitsItemValue(item));
+}
+
+// UNITS page button centers (screen pixels): CHANGE and BACK side by side
+// in one low row, 114 px apart like the SCREENS columns, so the upper half
+// is free for the large quantity name and unit.
+const int UNITS_BTN_BACK_X   = 176;
+const int UNITS_BTN_CHANGE_X = 290;
+const int UNITS_BTN_Y        = 320;
+
+void showUnitsSetup()
+{
+  clearLayer(contentLayer);
+
+  int mode = getCurrentRingColor();
+  uint32_t main = getRingMainColor(mode);
+  uint32_t highlight = getRingHighlightColor(mode);
+
+  // Quantity name one step up (24 -> 32), unit one step up (32 -> 48).
+  // Longest name, TIRE PRESSURE, is about 310 px wide at 32, inside the
+  // round screen at that height.
+  createLabel(contentLayer, "UNITS", &Xolonium_pn4D48pt7b, highlight, 0, -145);
+  createLabel(contentLayer, getUnitsItemName(unitsEditIndex), &Xolonium_pn4D32pt7b,
+              0xFFFFFF, 0, -85);
+  createLabel(contentLayer, getUnitsItemValue(unitsEditIndex), &Xolonium_pn4D48pt7b,
+              highlight, 0, -20);
+
+  // Swipe sideways to pick the unit (see handleSwipe).
+  //   CHANGE / BACK
+  // Touch areas in handleTap use these centers (x - 44, y - 37, 88 x 92).
+  const int circleSize = 68;
+  const int labelOffsetY = 50;
+
+  createCircleButtonCustom(contentLayer, "B", "BACK", UNITS_BTN_BACK_X, UNITS_BTN_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, main, main, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "C", "CHANGE", UNITS_BTN_CHANGE_X, UNITS_BTN_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x00FF80, 0x00FF80, 0xFFFFFF);
+}
+
+// SCREENS page button centers (screen pixels): three buttons on top, 110 px
+// apart like the Settings columns, and BACK centered below.
+const int SCREENS_BTN_LEFT_X   = 123;
+const int SCREENS_BTN_RIGHT_X  = 343;
+const int SCREENS_BTN_CENTER_X = 233;
+const int SCREENS_BTN_TOP_Y    = 225;
+const int SCREENS_BTN_BOTTOM_Y = 330;
+
+void showScreensSetup()
+{
+  clearLayer(contentLayer);
+
+  int mode = getCurrentRingColor();
+  uint32_t main = getRingMainColor(mode);
+  uint32_t highlight = getRingHighlightColor(mode);
+
+  createLabel(contentLayer, "SCREENS", &Xolonium_pn4D24pt7b, highlight, 0, -135);
+
+  bool shown = (hiddenScreensMask & (1UL << screensEditIndex)) == 0;
+
+  createLabel(contentLayer, GAUGE_NAMES[screensEditIndex], &Xolonium_pn4D32pt7b,
+              shown ? 0xFFFFFF : 0x777777, 0, -95);
+  createLabel(contentLayer, shown ? "SHOWN" : "HIDDEN", &Xolonium_pn4D24pt7b,
+              shown ? 0x00FF80 : 0x777777, 0, -58);
+
+  // Swipe sideways to pick the gauge (see handleSwipe).
+  //   SHOW-HIDE / RING / COLOR
+  //          BACK
+  // RING turns the gauge's ring on (green) or off (white), saved immediately.
+  // COLOR opens the ring color page; grey and inactive while the ring is off.
+  // The ring and button colors here follow that gauge (see ringColorScreenFor).
+  // Touch areas in handleTap use these centers (x - 44, y - 37, 88 x 92).
+  const int circleSize = 68;
+  const int labelOffsetY = 50;
+
+  if (shown)
+  {
+    createCircleButtonCustom(contentLayer, "H", "HIDE", SCREENS_BTN_LEFT_X, SCREENS_BTN_TOP_Y,
+                             circleSize, labelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x777777, 0xAAAAAA, 0xFFFFFF);
+  }
+  else
+  {
+    createCircleButtonCustom(contentLayer, "S", "SHOW", SCREENS_BTN_LEFT_X, SCREENS_BTN_TOP_Y,
+                             circleSize, labelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x00FF80, 0x00FF80, 0xFFFFFF);
+  }
+
+  bool ringOn = (ringOffMask & (1UL << screensEditIndex)) == 0;
+
+  createCircleButtonCustom(contentLayer, "R", "RING", SCREENS_BTN_CENTER_X, SCREENS_BTN_TOP_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                           ringOn ? 0x00FF80 : 0xFFFFFF,
+                           ringOn ? 0x00FF80 : 0xFFFFFF, 0xFFFFFF);
+
+  createCircleButtonCustom(contentLayer, "C", "COLOR", SCREENS_BTN_RIGHT_X, SCREENS_BTN_TOP_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                           ringOn ? highlight : 0x555555,
+                           ringOn ? highlight : 0x555555,
+                           ringOn ? 0xFFFFFF : 0x555555);
+
+  createCircleButtonCustom(contentLayer, "B", "BACK", SCREENS_BTN_CENTER_X, SCREENS_BTN_BOTTOM_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, main, main, 0xFFFFFF);
+}
+
+// =====================================================
+// RING page (Settings -> SCREENS -> COLOR)
+// =====================================================
+//
+// Ring color for the gauge picked on SCREENS (on/off is the SCREENS page's
+// RING button; this page only opens while the ring is on):
+//   PREV / NEXT      step through the 8 preset colors
+//   slider           any hue (custom; the white marker shows where)
+//   OK               saves, CANCEL restores the color it had when opened
+// Changes preview live on the ring and are only saved on OK.
+// Swipes are ignored here so dragging the slider can't change pages.
+//
+// Layout in screen pixels (center 233, 233):
+//   PREV (150,195)   NEXT (316,195)
+//   slider: 300 x 24 centered at y 275
+//   CANCEL (176,345)   OK (290,345)
+
+// Colors PREV / NEXT cycle through: every preset except OFF (the last one).
+const int RING_PRESET_COLOR_COUNT = RING_COLOR_COUNT - 1;
+
+const int RING_PAGE_ARROW_Y    = 195;
+const int RING_PAGE_PREV_X     = 150;
+const int RING_PAGE_NEXT_X     = 316;
+const int RING_PAGE_CANCEL_X   = 176;
+const int RING_PAGE_OK_X       = 290;
+const int RING_PAGE_BOTTOM_Y   = 345;
+
+const int RING_SLIDER_Y        = 275;   // center, screen pixels
+const int RING_SLIDER_W        = 300;
+const int RING_SLIDER_H        = 24;
+const int RING_SLIDER_LEFT     = 233 - RING_SLIDER_W / 2;   // 83
+const int RING_SLIDER_SEGMENTS = 30;    // 10 px each
+
+// A drag must start in this band (a bit bigger than the slider itself).
+const int RING_SLIDER_TOUCH_TOP    = 252;
+const int RING_SLIDER_TOUCH_BOTTOM = 300;
+
+int ringEditOriginalColor = RING_CYAN;
+bool ringSliderDragging = false;
+int ringSliderLastHue = -1;
+unsigned long ringSliderLastDrawMs = 0;
+
+// Live object on the RING page, moved while dragging instead of rebuilding
+// the whole page. Reset to nullptr each time the page is drawn.
+lv_obj_t *ringPageMarker = nullptr;
+
+int ringPageEditedScreen()
+{
+  return GAUGE_ORDER[screensEditIndex];
+}
+
+int ringSliderHueFromX(int x)
+{
+  int hue = (x - RING_SLIDER_LEFT) * 360 / RING_SLIDER_W;
+  if (hue < 0) hue = 0;
+  if (hue > 359) hue = 359;
+  return hue;
+}
+
+int ringSliderXFromHue(int hue)
+{
+  return RING_SLIDER_LEFT + hue * RING_SLIDER_W / 360;
+}
+
+bool isInRingSliderZone(int x, int y)
+{
+  return x >= RING_SLIDER_LEFT - 13 && x <= RING_SLIDER_LEFT + RING_SLIDER_W + 13 &&
+         y >= RING_SLIDER_TOUCH_TOP && y <= RING_SLIDER_TOUCH_BOTTOM;
+}
+
+void createRingSliderMarker(int hue)
+{
+  // White bar standing out above and below the hue strip.
+  ringPageMarker = createSolidRect(contentLayer, 6, RING_SLIDER_H + 16,
+                                   ringSliderXFromHue(hue) - 233, RING_SLIDER_Y - 233,
+                                   0xFFFFFF, LV_OPA_COVER, 3);
+}
+
+void openRingSetup()
+{
+  ringEditOriginalColor = getRingColorForScreen(ringPageEditedScreen());
+  ringSliderDragging = false;
+  ringSliderLastHue = -1;
+  currentScreen = SCREEN_RING_SETUP;
+  redrawUI();
+}
+
+void closeRingSetup(bool keep)
+{
+  if (keep)
+  {
+    saveRingSettings();
+  }
+  else
+  {
+    applyRingColorForScreen(ringPageEditedScreen(), ringEditOriginalColor);
+  }
+
+  ringSliderDragging = false;
+  currentScreen = SCREEN_SCREENS_SETUP;
+  redrawUI();
+}
+
+// PREV (-1) / NEXT (+1) through the 8 preset colors (OFF is the SCREENS
+// page's RING button). From a custom color, NEXT goes to the first preset
+// and PREV to the last.
+void stepRingPreset(int direction)
+{
+  int screen = ringPageEditedScreen();
+  int mode = getRingColorForScreen(screen);
+
+  if (mode < 0 || mode >= RING_PRESET_COLOR_COUNT)   // custom, or none known
+  {
+    mode = direction > 0 ? 0 : RING_PRESET_COLOR_COUNT - 1;
+  }
+  else
+  {
+    mode = (mode + direction + RING_PRESET_COLOR_COUNT) % RING_PRESET_COLOR_COUNT;
+  }
+
+  applyRingColorForScreen(screen, mode);
+  redrawUI();
+}
+
+// Slider drag: recolor only the ring and the marker, at most every 30 ms.
+// force = always apply (touch down and release). The rest of the page is
+// rebuilt on release.
+void dragRingSlider(int x, bool force)
+{
+  int hue = ringSliderHueFromX(x);
+  unsigned long now = millis();
+
+  if (!force)
+  {
+    if (hue == ringSliderLastHue) return;
+    if (now - ringSliderLastDrawMs < 30) return;
+  }
+
+  ringSliderLastHue = hue;
+  ringSliderLastDrawMs = now;
+
+  int mode = RING_CUSTOM_BASE + hue;
+  applyRingColorForScreen(ringPageEditedScreen(), mode);
+
+  drawRings();
+
+  if (ringPageMarker == nullptr)
+  {
+    createRingSliderMarker(hue);
+  }
+  else
+  {
+    lv_obj_align(ringPageMarker, LV_ALIGN_CENTER, ringSliderXFromHue(hue) - 233, RING_SLIDER_Y - 233);
+  }
+}
+
+void showRingSetup()
+{
+  clearLayer(contentLayer);
+  ringPageMarker = nullptr;
+
+  int mode = getCurrentRingColor();
+  uint32_t main = getRingMainColor(mode);
+  uint32_t highlight = getRingHighlightColor(mode);
+  uint32_t inner = getRingInnerColor(mode);
+
+  createLabel(contentLayer, "RING", &Xolonium_pn4D24pt7b, highlight, 0, -135);
+  createLabel(contentLayer, GAUGE_NAMES[screensEditIndex], &Xolonium_pn4D32pt7b,
+              0xFFFFFF, 0, -95);
+
+  // PREV  NEXT
+  const int arrowSize = 60;
+  const int arrowLabelOffsetY = 44;
+
+  createCircleButtonCustom(contentLayer, "P", "PREV", RING_PAGE_PREV_X, RING_PAGE_ARROW_Y,
+                           arrowSize, arrowLabelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, inner, inner, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "N", "NEXT", RING_PAGE_NEXT_X, RING_PAGE_ARROW_Y,
+                           arrowSize, arrowLabelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, highlight, highlight, 0xFFFFFF);
+
+  // Hue strip: 30 segments of 10 px, red -> yellow -> green -> cyan -> blue
+  // -> magenta, each colored by the hue at its center.
+  const int segmentW = RING_SLIDER_W / RING_SLIDER_SEGMENTS;
+
+  for (int i = 0; i < RING_SLIDER_SEGMENTS; i++)
+  {
+    int centerX = RING_SLIDER_LEFT + i * segmentW + segmentW / 2;
+    uint32_t color = hueToRgb(ringSliderHueFromX(centerX));
+
+    createSolidRect(contentLayer, segmentW, RING_SLIDER_H, centerX - 233, RING_SLIDER_Y - 233,
+                    color, LV_OPA_COVER, 0);
+  }
+
+  // The marker shows where a custom color sits; presets have none.
+  if (isCustomRing(mode))
+  {
+    createRingSliderMarker(customRingHue(mode));
+  }
+
+  // CANCEL / OK
+  const int circleSize = 68;
+  const int labelOffsetY = 50;
+
+  createCircleButtonCustom(contentLayer, "X", "CANCEL", RING_PAGE_CANCEL_X, RING_PAGE_BOTTOM_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x777777, 0xAAAAAA, 0xFFFFFF);
+  createCircleButtonCustom(contentLayer, "O", "OK", RING_PAGE_OK_X, RING_PAGE_BOTTOM_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, main, main, 0xFFFFFF);
+}
+
+void saveScreenSettings()
+{
+  prefs.begin("blueline", false);
+  prefs.putULong("hiddenScreens", hiddenScreensMask);
+  prefs.putULong("ringOff", ringOffMask);
+  prefs.end();
 }
 
 // =====================================================
@@ -5419,12 +6757,12 @@ void drawCurrentScreen()
       showMpgGauge();
       break;
 
-    case SCREEN_CHRONO:
-      showChronographGauge();
-      break;
-
     case SCREEN_TPMS:
       showTpmsGauge();
+      break;
+
+    case SCREEN_FUEL:
+      showFuelGauge();
       break;
 
     case SCREEN_BLE_MENU:
@@ -5435,154 +6773,222 @@ void drawCurrentScreen()
       showShiftSettings();
       break;
 
+    case SCREEN_SETTINGS:
+      showSettings();
+      break;
+
+    case SCREEN_SCREENS_SETUP:
+      showScreensSetup();
+      break;
+
+    case SCREEN_RING_SETUP:
+      showRingSetup();
+      break;
+
+    case SCREEN_UNITS_SETUP:
+      showUnitsSetup();
+      break;
+
+    case SCREEN_BATTERY_SETUP:
+      showBatterySetup();
+      break;
+
     case SCREEN_BATTERY:
     default:
       showBatteryGauge();
       break;
   }
+
+  drawObdLatencyLabel();
+}
+
+// Small OBD round-trip label (Settings -> LATENCY), bottom center of every
+// gauge page. The 270-degree shift arc leaves the bottom open, and the
+// lowest gauge content (battery icon, fuel amount, gauge icons) ends about
+// 165 px below center, so +188 sits clear of it and inside the ring.
+// It is redrawn with the page on every poll, so it follows the average.
+void drawObdLatencyLabel()
+{
+  if (!showObdLatency || !isGaugeScreen() || demoMode ||
+      !bleConnected || !obdReady || !obdInitDone)
+  {
+    return;
+  }
+
+  char text[16];
+  uint32_t color;
+
+  if (obdLatencyHasValue && !obdLatencyTimedOut)
+  {
+    snprintf(text, sizeof(text), "%lu ms", (unsigned long)((obdLatencyAvgX8 + 4) / 8));
+    color = 0xAAAAAA;
+  }
+  else
+  {
+    snprintf(text, sizeof(text), "-- ms");
+    color = 0x555555;
+  }
+
+  createLabel(contentLayer, text, &Xolonium_pn4D24pt7b, color, 0, 188);
+}
+
+void saveObdLatencySettings()
+{
+  prefs.begin("blueline", false);
+  prefs.putBool("showLatency", showObdLatency);
+  prefs.end();
 }
 
 void redrawUI()
 {
+  updateShiftAlert();
+
+  if (shiftAlertApplies())
+  {
+    showShiftAlert();
+    return;
+  }
+
+  shiftAlertDrawn = false;
   drawRings();
   drawCurrentScreen();
+  lastLiveRedrawMs = millis();
+}
+
+// Redraw for new OBD data (loop(), core 1). Cheaper than redrawUI so a fast
+// adapter can't keep the UI core busy redrawing and make touch sluggish:
+//  - the rings don't change with the data, so only the content layer is
+//    rebuilt (rebuilding the full-screen rings forces a full-screen render)
+//  - at most one redraw per LIVE_REDRAW_MIN_MS; faster data just waits and
+//    the next redraw shows the newest values
+//  - no redraws while a finger is on the screen, so swipes stay responsive
+//    and the new page draws as soon as the finger lifts
+// The shift alert turning on or off is never delayed.
+void redrawLiveData()
+{
+  updateShiftAlert();
+  bool alertNow = shiftAlertApplies();
+  bool alertChanged = alertNow != shiftAlertDrawn;
+
+  if (!alertChanged)
+  {
+    if (touchActive || pendingTouchRelease)
+    {
+      return;   // obdLiveDataChanged stays set; redraw after release
+    }
+
+    if (millis() - lastLiveRedrawMs < LIVE_REDRAW_MIN_MS)
+    {
+      return;
+    }
+  }
+
+  obdLiveDataChanged = false;
+
+  // Data that arrived just as the user left the gauges: nothing to update.
+  if (!isGaugeScreen())
+  {
+    return;
+  }
+
+  if (alertChanged)
+  {
+    redrawUI();   // alert on: white page; alert off: rings + page again
+    return;
+  }
+
+  if (alertNow)
+  {
+    showShiftAlert();   // only redraws when the RPM value changed
+  }
+  else
+  {
+    drawCurrentScreen();
+  }
+
+  lastLiveRedrawMs = millis();
 }
 
 // =====================================================
 // Navigation
 // =====================================================
 
-void nextGauge()
+// =====================================================
+// Swipe rotation
+// =====================================================
+//
+// Shown gauges in GAUGE_ORDER, then Settings, then back to the start.
+// Hidden gauges (Settings -> SCREENS) are skipped. Settings can't be hidden.
+
+int gaugeOrderIndex(int screen)
 {
-  if (currentScreen == SCREEN_ALL_IN_ONE)
+  for (int i = 0; i < GAUGE_COUNT; i++)
   {
-    currentScreen = SCREEN_RPM;
+    if (GAUGE_ORDER[i] == screen) return i;
   }
-  else if (currentScreen == SCREEN_RPM)
+
+  return -1;
+}
+
+bool isScreenShown(int screen)
+{
+  int i = gaugeOrderIndex(screen);
+  return i < 0 || (hiddenScreensMask & (1UL << i)) == 0;
+}
+
+int firstShownScreen()
+{
+  for (int i = 0; i < GAUGE_COUNT; i++)
   {
-    currentScreen = SCREEN_SPEED;
+    if ((hiddenScreensMask & (1UL << i)) == 0) return GAUGE_ORDER[i];
   }
-  else if (currentScreen == SCREEN_SPEED)
+
+  return SCREEN_SETTINGS;
+}
+
+// Next (+1) or previous (-1) screen in the rotation, skipping hidden gauges.
+int stepRotation(int fromScreen, int direction)
+{
+  const int slots = GAUGE_COUNT + 1;   // last slot is Settings
+  int pos = gaugeOrderIndex(fromScreen);
+
+  if (pos < 0) pos = GAUGE_COUNT;      // Settings, or any non-gauge screen
+
+  for (int k = 0; k < slots; k++)
   {
-    currentScreen = SCREEN_THROTTLE;
+    pos = (pos + direction + slots) % slots;
+
+    if (pos == GAUGE_COUNT) return SCREEN_SETTINGS;
+    if ((hiddenScreensMask & (1UL << pos)) == 0) return GAUGE_ORDER[pos];
   }
-  else if (currentScreen == SCREEN_THROTTLE)
+
+  return SCREEN_SETTINGS;
+}
+
+void enterRotationScreen(int screen)
+{
+  currentScreen = screen;
+
+  if (screen == SCREEN_ALL_IN_ONE)
   {
-    currentScreen = SCREEN_INTAKE_AIR;
-  }
-  else if (currentScreen == SCREEN_INTAKE_AIR)
-  {
-    currentScreen = SCREEN_COOLANT;
-  }
-  else if (currentScreen == SCREEN_COOLANT)
-  {
-    currentScreen = SCREEN_BATTERY;
-  }
-  else if (currentScreen == SCREEN_BATTERY)
-  {
-    currentScreen = SCREEN_TPMS;
-  }
-  else if (currentScreen == SCREEN_TPMS)
-  {
-    currentScreen = SCREEN_AIRFLOW;
-  }
-  else if (currentScreen == SCREEN_AIRFLOW)
-  {
-    currentScreen = SCREEN_MPG;
-    mpgPollStep = 0;
-  }
-  else if (currentScreen == SCREEN_MPG)
-  {
-    currentScreen = SCREEN_CHRONO;
-    chronoPollStep = 0;
-  }
-  else
-  {
-    currentScreen = SCREEN_ALL_IN_ONE;
     allInOnePollStep = 0;
+    allInOneIntakePollMs = 0;   // fetch intake air early on entry
   }
+  if (screen == SCREEN_MPG) mpgPollStep = 0;
 
   lastGaugeScreen = currentScreen;
   lastObdPollTime = 0;
   redrawUI();
+}
+
+void nextGauge()
+{
+  enterRotationScreen(stepRotation(currentScreen, 1));
 }
 
 void previousGauge()
 {
-  if (currentScreen == SCREEN_ALL_IN_ONE)
-  {
-    currentScreen = SCREEN_CHRONO;
-    chronoPollStep = 0;
-  }
-  else if (currentScreen == SCREEN_CHRONO)
-  {
-    currentScreen = SCREEN_MPG;
-    mpgPollStep = 0;
-  }
-  else if (currentScreen == SCREEN_MPG)
-  {
-    currentScreen = SCREEN_AIRFLOW;
-  }
-  else if (currentScreen == SCREEN_AIRFLOW)
-  {
-    currentScreen = SCREEN_TPMS;
-  }
-  else if (currentScreen == SCREEN_TPMS)
-  {
-    currentScreen = SCREEN_BATTERY;
-  }
-  else if (currentScreen == SCREEN_BATTERY)
-  {
-    currentScreen = SCREEN_COOLANT;
-  }
-  else if (currentScreen == SCREEN_COOLANT)
-  {
-    currentScreen = SCREEN_INTAKE_AIR;
-  }
-  else if (currentScreen == SCREEN_INTAKE_AIR)
-  {
-    currentScreen = SCREEN_THROTTLE;
-  }
-  else if (currentScreen == SCREEN_THROTTLE)
-  {
-    currentScreen = SCREEN_SPEED;
-  }
-  else if (currentScreen == SCREEN_SPEED)
-  {
-    currentScreen = SCREEN_RPM;
-  }
-  else if (currentScreen == SCREEN_RPM)
-  {
-    currentScreen = SCREEN_ALL_IN_ONE;
-    allInOnePollStep = 0;
-  }
-  else
-  {
-    currentScreen = SCREEN_ALL_IN_ONE;
-    allInOnePollStep = 0;
-  }
-
-  lastGaugeScreen = currentScreen;
-  lastObdPollTime = 0;
-  redrawUI();
-}
-
-void nextRingColor()
-{
-  int currentColor = getCurrentRingColor();
-  int newColor = wrapRingColor(currentColor + 1);
-
-  setCurrentRingColor(newColor);
-  redrawUI();
-}
-
-void previousRingColor()
-{
-  int currentColor = getCurrentRingColor();
-  int newColor = wrapRingColor(currentColor - 1);
-
-  setCurrentRingColor(newColor);
-  redrawUI();
+  enterRotationScreen(stepRotation(currentScreen, -1));
 }
 
 // =====================================================
@@ -5591,16 +6997,19 @@ void previousRingColor()
 
 void adjustSelectedShiftRpm(int amount)
 {
-  shiftLightRpm[selectedShiftStep] += amount;
-
-  if (shiftLightRpm[selectedShiftStep] < SHIFT_RPM_MIN)
+  if (shiftEditField == SHIFT_EDIT_SHIFT)
   {
-    shiftLightRpm[selectedShiftStep] = SHIFT_RPM_MIN;
+    shiftRpm = constrain(shiftRpm + amount, SHIFT_RPM_MIN, SHIFT_RPM_MAX);
+
+    // Keep the lights-start point below the shift point.
+    if (shiftLightStartRpm > shiftRpm - SHIFT_START_GAP_MIN)
+    {
+      shiftLightStartRpm = max(SHIFT_START_RPM_MIN, shiftRpm - SHIFT_START_GAP_MIN);
+    }
   }
-
-  if (shiftLightRpm[selectedShiftStep] > SHIFT_RPM_MAX)
+  else
   {
-    shiftLightRpm[selectedShiftStep] = SHIFT_RPM_MAX;
+    shiftLightStartRpm = constrain(shiftLightStartRpm + amount, SHIFT_START_RPM_MIN, shiftRpm - SHIFT_START_GAP_MIN);
   }
 
   redrawUI();
@@ -5623,20 +7032,25 @@ void loadSettings()
   intakeAirRingColor = prefs.getInt("intakeRing", RING_CYAN);
   airflowRingColor = prefs.getInt("airflowRing", RING_CYAN);
   mpgRingColor = prefs.getInt("mpgRing", RING_CYAN);
-  chronoRingColor = prefs.getInt("chronoRing", RING_BLUE);
   tpmsRingColor = prefs.getInt("tpmsRing", RING_CYAN);
+  fuelRingColor = prefs.getInt("fuelRing", RING_CYAN);
   speedUnitMode = prefs.getInt("speedUnit", SPEED_UNIT_MPH);
   mpgUnitMode = prefs.getInt("mpgUnit", MPG_UNIT_MPG);
   airflowUnitMode = prefs.getInt("airflowUnit", AIRFLOW_UNIT_GPS);
   coolantUnitMode = prefs.getInt("coolantUnit", TEMP_UNIT_F);
   intakeAirUnitMode = prefs.getInt("intakeUnit", TEMP_UNIT_F);
   tpmsUnitMode = prefs.getInt("tpmsUnit", TPMS_UNIT_PSI);
+  fuelLevelUnitMode = prefs.getInt("fuelLvlUnit", FUEL_LEVEL_UNIT_GAL);
+  batteryType = prefs.getInt("batteryType", BATTERY_TYPE_LEAD_ACID);
   brightnessMode = prefs.getInt("brightness", BRIGHTNESS_BRIGHT);
   displayRotationMode = prefs.getInt("displayRot", DISPLAY_ROTATION_NORMAL);
   connectedBleName = prefs.getString("bleName", "");
   connectedBleAddress = prefs.getString("bleAddr", "");
   mpgTripMiles = prefs.getFloat("mpgMiles", 0.0);
   mpgTripGallons = prefs.getFloat("mpgGallons", 0.0);
+  hiddenScreensMask = prefs.getULong("hiddenScreens", 0);
+  ringOffMask = prefs.getULong("ringOff", 0);
+  showObdLatency = prefs.getBool("showLatency", false);
 
   prefs.end();
 
@@ -5662,8 +7076,37 @@ void loadSettings()
   intakeAirRingColor = wrapRingColor(intakeAirRingColor);
   airflowRingColor = wrapRingColor(airflowRingColor);
   mpgRingColor = wrapRingColor(mpgRingColor);
-  chronoRingColor = wrapRingColor(chronoRingColor);
   tpmsRingColor = wrapRingColor(tpmsRingColor);
+  fuelRingColor = wrapRingColor(fuelRingColor);
+
+  // Older settings stored "ring off" as the color itself. Move it to
+  // ringOffMask and give the ring a color to come back with.
+  bool ringOffMigrated = false;
+  for (int i = 0; i < GAUGE_COUNT; i++)
+  {
+    if ((ringOffMask & (1UL << i)) == 0 && getRingColorForScreen(GAUGE_ORDER[i]) == RING_OFF)
+    {
+      ringOffMask |= (1UL << i);
+      applyRingColorForScreen(GAUGE_ORDER[i], RING_CYAN);
+      ringOffMigrated = true;
+    }
+  }
+
+  if (ringOffMigrated)
+  {
+    saveRingSettings();
+    saveScreenSettings();
+  }
+
+  if (fuelLevelUnitMode != FUEL_LEVEL_UNIT_GAL && fuelLevelUnitMode != FUEL_LEVEL_UNIT_L)
+  {
+    fuelLevelUnitMode = FUEL_LEVEL_UNIT_GAL;
+  }
+
+  if (batteryType < 0 || batteryType >= BATTERY_TYPE_COUNT)
+  {
+    batteryType = BATTERY_TYPE_LEAD_ACID;
+  }
 
   if (tpmsUnitMode != TPMS_UNIT_PSI &&
       tpmsUnitMode != TPMS_UNIT_KPA &&
@@ -5697,6 +7140,9 @@ void loadSettings()
     intakeAirUnitMode = TEMP_UNIT_F;
   }
 
+  // Temperature is one setting on the UNITS page; older builds saved two.
+  coolantUnitMode = intakeAirUnitMode;
+
   if (brightnessMode < BRIGHTNESS_DIM || brightnessMode > BRIGHTNESS_BRIGHT)
   {
     brightnessMode = BRIGHTNESS_BRIGHT;
@@ -5729,8 +7175,8 @@ void saveRingSettings()
   prefs.putInt("intakeRing", intakeAirRingColor);
   prefs.putInt("airflowRing", airflowRingColor);
   prefs.putInt("mpgRing", mpgRingColor);
-  prefs.putInt("chronoRing", chronoRingColor);
   prefs.putInt("tpmsRing", tpmsRingColor);
+  prefs.putInt("fuelRing", fuelRingColor);
 
   prefs.end();
 }
@@ -5777,6 +7223,20 @@ void saveTpmsUnitSettings()
   prefs.end();
 }
 
+void saveFuelLevelUnitSettings()
+{
+  prefs.begin("blueline", false);
+  prefs.putInt("fuelLvlUnit", fuelLevelUnitMode);
+  prefs.end();
+}
+
+void saveBatteryTypeSettings()
+{
+  prefs.begin("blueline", false);
+  prefs.putInt("batteryType", batteryType);
+  prefs.end();
+}
+
 void saveMpgAverageSettings()
 {
   prefs.begin("blueline", false);
@@ -5789,28 +7249,23 @@ void loadShiftLightSettings()
 {
   prefs.begin("blueline", true);
 
-  for (int i = 0; i < SHIFT_STEP_COUNT; i++)
-  {
-    String key = "shift" + String(i);
-    shiftLightRpm[i] = prefs.getInt(key.c_str(), shiftLightRpm[i]);
-
-    if (shiftLightRpm[i] < SHIFT_RPM_MIN) shiftLightRpm[i] = SHIFT_RPM_MIN;
-    if (shiftLightRpm[i] > SHIFT_RPM_MAX) shiftLightRpm[i] = SHIFT_RPM_MAX;
-  }
+  // Older firmware stored ten per-step values ("shift0".."shift9");
+  // its last step was the shift point, so use it as the default.
+  int legacyShift = prefs.getInt("shift9", 7500);
+  shiftRpm = prefs.getInt("shiftRpm", legacyShift);
+  shiftLightStartRpm = prefs.getInt("shiftStart", 4500);
 
   prefs.end();
+
+  shiftRpm = constrain(shiftRpm, SHIFT_RPM_MIN, SHIFT_RPM_MAX);
+  shiftLightStartRpm = constrain(shiftLightStartRpm, SHIFT_START_RPM_MIN, shiftRpm - SHIFT_START_GAP_MIN);
 }
 
 void saveShiftLightSettings()
 {
   prefs.begin("blueline", false);
-
-  for (int i = 0; i < SHIFT_STEP_COUNT; i++)
-  {
-    String key = "shift" + String(i);
-    prefs.putInt(key.c_str(), shiftLightRpm[i]);
-  }
-
+  prefs.putInt("shiftRpm", shiftRpm);
+  prefs.putInt("shiftStart", shiftLightStartRpm);
   prefs.end();
 }
 
@@ -5896,118 +7351,14 @@ bool readTouchPoint(int &x, int &y)
 
 int getLongPressTargetFromStart(int x, int y)
 {
-  if (currentScreen == SCREEN_ALL_IN_ONE)
-  {
-    // All-In-One BT icon is at the bottom center.
-    if (isInRect(x, y, 110, 315, 246, 151))
-    {
-      Serial.println("Long press target = BT");
-      return LONG_TARGET_BT;
-    }
-
-    // All-In-One speed number + MPH/KPH area.
-    if (isInRect(x, y, 92, 145, 282, 100))
-    {
-      Serial.println("Long press target = UNIT");
-      return LONG_TARGET_UNIT;
-    }
-
-    // All-In-One intake air area on the lower-right side.
-    if (isInRect(x, y, 235, 250, 210, 145))
-    {
-      Serial.println("Long press target = INTAKE AIR UNIT");
-      return LONG_TARGET_INTAKE_AIR_UNIT;
-    }
-  }
-
-  if (currentScreen == SCREEN_RPM)
-  {
-    if (isInRect(x, y, 110, 230, 246, 120))
-    {
-      Serial.println("Long press target = GEAR");
-      return LONG_TARGET_GEAR;
-    }
-  }
-
-  if (currentScreen == SCREEN_SPEED)
-  {
-    if (isInRect(x, y, 90, 220, 286, 150))
-    {
-      Serial.println("Long press target = UNIT");
-      return LONG_TARGET_UNIT;
-    }
-  }
-
-  if (currentScreen == SCREEN_COOLANT)
-  {
-    if (isInRect(x, y, 80, 145, 306, 145))
-    {
-      Serial.println("Long press target = COOLANT UNIT");
-      return LONG_TARGET_COOLANT_UNIT;
-    }
-  }
-
-  if (currentScreen == SCREEN_INTAKE_AIR)
-  {
-    if (isInRect(x, y, 80, 145, 306, 145))
-    {
-      Serial.println("Long press target = INTAKE AIR UNIT");
-      return LONG_TARGET_INTAKE_AIR_UNIT;
-    }
-  }
-
-  if (currentScreen == SCREEN_AIRFLOW)
-  {
-    // Long-press the airflow value to switch g/s <-> L/s.
-    if (isInRect(x, y, 70, 135, 326, 160))
-    {
-      Serial.println("Long press target = AIRFLOW UNIT");
-      return LONG_TARGET_AIRFLOW_UNIT;
-    }
-  }
-
+  // Units moved to Settings -> UNITS. The only long-press left is the MPG reset.
   if (currentScreen == SCREEN_MPG)
   {
-    // Long-press the MPG / L/100km title to switch fuel-economy units.
-    if (isInRect(x, y, 90, 55, 286, 90))
-    {
-      Serial.println("Long press target = MPG UNIT");
-      return LONG_TARGET_MPG_UNIT;
-    }
-
     // Long-press the main/average value area to reset the saved MPG trip average.
     if (isInRect(x, y, 80, 145, 306, 145))
     {
       Serial.println("Long press target = MPG RESET");
       return LONG_TARGET_MPG_RESET;
-    }
-  }
-
-  if (currentScreen == SCREEN_TPMS)
-  {
-    if (isInRect(x, y, 130, 175, 206, 116))
-    {
-      Serial.println("Long press target = TPMS UNIT");
-      return LONG_TARGET_TPMS_UNIT;
-    }
-  }
-
-  if (currentScreen == SCREEN_BATTERY ||
-      currentScreen == SCREEN_ALL_IN_ONE ||
-      currentScreen == SCREEN_RPM ||
-      currentScreen == SCREEN_SPEED ||
-      currentScreen == SCREEN_COOLANT ||
-      currentScreen == SCREEN_THROTTLE ||
-      currentScreen == SCREEN_INTAKE_AIR ||
-      currentScreen == SCREEN_AIRFLOW ||
-      currentScreen == SCREEN_MPG ||
-      currentScreen == SCREEN_CHRONO ||
-      currentScreen == SCREEN_TPMS)
-  {
-    if (isInRect(x, y, 110, 315, 246, 151))
-    {
-      Serial.println("Long press target = BT");
-      return LONG_TARGET_BT;
     }
   }
 
@@ -6017,98 +7368,10 @@ int getLongPressTargetFromStart(int x, int y)
 
 void triggerLongPressTarget()
 {
-  if (longPressTarget == LONG_TARGET_BT)
-  {
-    Serial.println("BT long press triggered");
-    openBleMenu();
-    return;
-  }
-
-  if (longPressTarget == LONG_TARGET_GEAR)
-  {
-    Serial.println("Gear long press triggered");
-    lastGaugeScreen = SCREEN_RPM;
-    currentScreen = SCREEN_SHIFT_SETTINGS;
-    redrawUI();
-    return;
-  }
-
-  if (longPressTarget == LONG_TARGET_UNIT)
-  {
-    Serial.println("Unit long press triggered");
-
-    speedUnitMode = speedUnitMode == SPEED_UNIT_MPH ? SPEED_UNIT_KPH : SPEED_UNIT_MPH;
-    saveSpeedSettings();
-    redrawUI();
-    return;
-  }
-
-  if (longPressTarget == LONG_TARGET_COOLANT_UNIT)
-  {
-    Serial.println("Coolant unit long press triggered");
-
-    coolantUnitMode = coolantUnitMode == TEMP_UNIT_F ? TEMP_UNIT_C : TEMP_UNIT_F;
-    saveCoolantUnitSettings();
-    redrawUI();
-    return;
-  }
-
-  if (longPressTarget == LONG_TARGET_INTAKE_AIR_UNIT)
-  {
-    Serial.println("Intake air unit long press triggered");
-
-    intakeAirUnitMode = intakeAirUnitMode == TEMP_UNIT_F ? TEMP_UNIT_C : TEMP_UNIT_F;
-    saveIntakeAirUnitSettings();
-    redrawUI();
-    return;
-  }
-
-  if (longPressTarget == LONG_TARGET_AIRFLOW_UNIT)
-  {
-    Serial.println("Airflow unit long press triggered");
-
-    airflowUnitMode = airflowUnitMode == AIRFLOW_UNIT_GPS ? AIRFLOW_UNIT_LPS : AIRFLOW_UNIT_GPS;
-    saveAirflowUnitSettings();
-    redrawUI();
-    return;
-  }
-
-  if (longPressTarget == LONG_TARGET_MPG_UNIT)
-  {
-    Serial.println("MPG unit long press triggered");
-
-    mpgUnitMode = mpgUnitMode == MPG_UNIT_MPG ? MPG_UNIT_L_PER_100KM : MPG_UNIT_MPG;
-    saveMpgUnitSettings();
-    redrawUI();
-    return;
-  }
-
   if (longPressTarget == LONG_TARGET_MPG_RESET)
   {
     Serial.println("MPG average reset long press triggered");
     resetAverageMpg();
-    return;
-  }
-
-  if (longPressTarget == LONG_TARGET_TPMS_UNIT)
-  {
-    Serial.println("TPMS unit long press triggered");
-
-    if (tpmsUnitMode == TPMS_UNIT_PSI)
-    {
-      tpmsUnitMode = TPMS_UNIT_KPA;
-    }
-    else if (tpmsUnitMode == TPMS_UNIT_KPA)
-    {
-      tpmsUnitMode = TPMS_UNIT_BAR;
-    }
-    else
-    {
-      tpmsUnitMode = TPMS_UNIT_PSI;
-    }
-
-    saveTpmsUnitSettings();
-    redrawUI();
     return;
   }
 
@@ -6192,14 +7455,6 @@ void handleTap(int x, int y)
   Serial.print(" y=");
   Serial.println(y);
 
-  if (currentScreen == SCREEN_CHRONO)
-  {
-    // Chronograph touch control:
-    // tap anywhere on the screen = reset.
-    resetChronograph();
-    return;
-  }
-
   if (isGaugeScreen())
   {
     if (checkDoubleTap(x, y))
@@ -6215,21 +7470,45 @@ void handleTap(int x, int y)
 
     if (bleMenuState == BLE_MENU_SELECT)
     {
-      const int deviceX[3] = {150, 316, 150};
-      const int deviceY[3] = {195, 195, 315};
+      const int rowRectY = BLE_SELECT_ROW_Y - 37;
 
-      for (int i = 0; i < bleResultCount && i < 3; i++)
+      if (bleResultCount > 0)
       {
-        // Hitbox includes the circle and the device name underneath.
-        if (isInRect(x, y, deviceX[i] - 48, deviceY[i] - 42, 96, 112))
+        // PREV (wraps to the last device)
+        if (isInRect(x, y, BLE_SELECT_PREV_X - 44, rowRectY, 88, 92))
         {
-          connectToBleResult(i);
+          if (bleResultCount > 1)
+          {
+            bleSelectIndex = (bleSelectIndex + bleResultCount - 1) % bleResultCount;
+            redrawUI();
+          }
+          return;
+        }
+
+        // CONNECT to the device shown
+        if (isInRect(x, y, BLE_SELECT_CONNECT_X - 44, rowRectY, 88, 92))
+        {
+          if (bleSelectIndex >= 0 && bleSelectIndex < bleResultCount)
+          {
+            connectToBleResult(bleSelectIndex);
+          }
+          return;
+        }
+
+        // NEXT (wraps to the first device)
+        if (isInRect(x, y, BLE_SELECT_NEXT_X - 44, rowRectY, 88, 92))
+        {
+          if (bleResultCount > 1)
+          {
+            bleSelectIndex = (bleSelectIndex + 1) % bleResultCount;
+            redrawUI();
+          }
           return;
         }
       }
 
-      // Fourth circle is BACK in the bottom-right position.
-      if (isInRect(x, y, 268, 273, 96, 112))
+      // BACK
+      if (isInRect(x, y, BLE_SELECT_BACK_X - 44, BLE_SELECT_BACK_Y - 37, 88, 92))
       {
         bleMenuState = BLE_MENU_MAIN;
         bleStatusText = bleConnected ? "CONNECTED" : "READY";
@@ -6293,72 +7572,264 @@ void handleTap(int x, int y)
 
     if (isInRect(x, y, 270, 277, 92, 108))
     {
-      bleMenuState = BLE_MENU_MAIN;
-      goBackToLastGauge();
+      openSettings();
       return;
     }
   }
 
+  if (currentScreen == SCREEN_SETTINGS)
+  {
+    // 3 rows (see showSettings). Touch areas are 88 x 92 around each center.
+    //   Row 1: BLE   / SHIFT  / SCREENS
+    //   Row 2: BATTERY / ROTATE / UNITS
+    //   Row 3:   LATENCY / DEMO
+    const int row1RectY = SETTINGS_ROW1_Y - 37;
+    const int row2RectY = SETTINGS_ROW2_Y - 37;
+    const int row3RectY = SETTINGS_ROW3_Y - 37;
+
+    // BLE
+    if (isInRect(x, y, SETTINGS_COL_LEFT_X - 44, row1RectY, 88, 92))
+    {
+      openBleMenu();
+      return;
+    }
+
+    // SHIFT
+    if (isInRect(x, y, SETTINGS_COL_CENTER_X - 44, row1RectY, 88, 92))
+    {
+      loadShiftLightSettings();
+      shiftEditField = SHIFT_EDIT_SHIFT;
+      currentScreen = SCREEN_SHIFT_SETTINGS;
+      redrawUI();
+      return;
+    }
+
+    // SCREENS
+    if (isInRect(x, y, SETTINGS_COL_RIGHT_X - 44, row1RectY, 88, 92))
+    {
+      screensEditIndex = 0;
+      currentScreen = SCREEN_SCREENS_SETUP;
+      redrawUI();
+      return;
+    }
+
+    // ROTATE (same as holding BOOT + PWR)
+    if (isInRect(x, y, SETTINGS_COL_CENTER_X - 44, row2RectY, 88, 92))
+    {
+      toggleDisplayRotation();
+      return;
+    }
+
+    // UNITS
+    if (isInRect(x, y, SETTINGS_COL_RIGHT_X - 44, row2RectY, 88, 92))
+    {
+      unitsEditIndex = 0;
+      currentScreen = SCREEN_UNITS_SETUP;
+      redrawUI();
+      return;
+    }
+
+    // BATTERY (battery type)
+    if (isInRect(x, y, SETTINGS_COL_LEFT_X - 44, row2RectY, 88, 92))
+    {
+      currentScreen = SCREEN_BATTERY_SETUP;
+      redrawUI();
+      return;
+    }
+
+    // DEMO (only without a car connection)
+    if (isInRect(x, y, SETTINGS_ROW3_RIGHT_X - 44, row3RectY, 88, 92))
+    {
+      if (!bleConnected)
+      {
+        setDemoMode(!demoMode);
+      }
+      redrawUI();
+      return;
+    }
+
+    // LATENCY (global on/off, saved immediately)
+    if (isInRect(x, y, SETTINGS_ROW3_LEFT_X - 44, row3RectY, 88, 92))
+    {
+      showObdLatency = !showObdLatency;
+      saveObdLatencySettings();
+      Serial.println(showObdLatency ? "Latency label ON" : "Latency label OFF");
+      redrawUI();
+      return;
+    }
+
+    return;
+  }
+
+  if (currentScreen == SCREEN_BATTERY_SETUP)
+  {
+    const int rowRectY = BATTERY_SETUP_ROW_Y - 37;
+
+    // Battery type buttons (saved immediately)
+    for (int i = 0; i < BATTERY_TYPE_COUNT; i++)
+    {
+      if (isInRect(x, y, BATTERY_SETUP_TYPE_X[i] - 44, rowRectY, 88, 92))
+      {
+        if (batteryType != i)
+        {
+          batteryType = i;
+          saveBatteryTypeSettings();
+          Serial.print("Battery type: ");
+          Serial.println(BATTERY_TYPE_NAMES[i]);
+        }
+        redrawUI();
+        return;
+      }
+    }
+
+    // BACK
+    if (isInRect(x, y, BATTERY_SETUP_BACK_X - 44, BATTERY_SETUP_BACK_Y - 37, 88, 92))
+    {
+      openSettings();
+      return;
+    }
+
+    return;
+  }
+
+  if (currentScreen == SCREEN_UNITS_SETUP)
+  {
+    // Item selection is a sideways swipe (handleSwipe).
+
+    // CHANGE (saved immediately)
+    if (isInRect(x, y, UNITS_BTN_CHANGE_X - 44, UNITS_BTN_Y - 37, 88, 92))
+    {
+      cycleUnitsItem(unitsEditIndex);
+      redrawUI();
+      return;
+    }
+
+    // BACK
+    if (isInRect(x, y, UNITS_BTN_BACK_X - 44, UNITS_BTN_Y - 37, 88, 92))
+    {
+      openSettings();
+      return;
+    }
+
+    return;
+  }
+
+  if (currentScreen == SCREEN_SCREENS_SETUP)
+  {
+    // Gauge selection is a sideways swipe (handleSwipe). Touch areas are
+    // 88 x 92 around each button center, like the other Settings pages.
+    const int topRectY    = SCREENS_BTN_TOP_Y - 37;
+    const int bottomRectY = SCREENS_BTN_BOTTOM_Y - 37;
+
+    // SHOW / HIDE (saved immediately)
+    if (isInRect(x, y, SCREENS_BTN_LEFT_X - 44, topRectY, 88, 92))
+    {
+      hiddenScreensMask ^= (1UL << screensEditIndex);
+      saveScreenSettings();
+      redrawUI();
+      return;
+    }
+
+    // RING on / off (saved immediately)
+    if (isInRect(x, y, SCREENS_BTN_CENTER_X - 44, topRectY, 88, 92))
+    {
+      ringOffMask ^= (1UL << screensEditIndex);
+      saveScreenSettings();
+      redrawUI();
+      return;
+    }
+
+    // COLOR: ring color page for the gauge being edited (only while the ring is on)
+    if (isInRect(x, y, SCREENS_BTN_RIGHT_X - 44, topRectY, 88, 92))
+    {
+      if ((ringOffMask & (1UL << screensEditIndex)) == 0)
+      {
+        openRingSetup();
+      }
+      return;
+    }
+
+    // BACK (centered in the bottom row)
+    if (isInRect(x, y, SCREENS_BTN_CENTER_X - 44, bottomRectY, 88, 92))
+    {
+      openSettings();
+      return;
+    }
+
+    return;
+  }
+
+  if (currentScreen == SCREEN_RING_SETUP)
+  {
+    // The slider is handled while the finger is down (handleTouch); these
+    // are the buttons. PREV / NEXT areas end at y 250, above the slider band.
+    const int arrowRectY  = RING_PAGE_ARROW_Y - 37;
+    const int bottomRectY = RING_PAGE_BOTTOM_Y - 37;
+
+    if (isInRect(x, y, RING_PAGE_PREV_X - 44, arrowRectY, 88, 92))
+    {
+      stepRingPreset(-1);
+      return;
+    }
+
+    if (isInRect(x, y, RING_PAGE_NEXT_X - 44, arrowRectY, 88, 92))
+    {
+      stepRingPreset(1);
+      return;
+    }
+
+    if (isInRect(x, y, RING_PAGE_CANCEL_X - 44, bottomRectY, 88, 92))
+    {
+      closeRingSetup(false);
+      return;
+    }
+
+    if (isInRect(x, y, RING_PAGE_OK_X - 44, bottomRectY, 88, 92))
+    {
+      closeRingSetup(true);
+      return;
+    }
+
+    return;
+  }
+
   if (currentScreen == SCREEN_SHIFT_SETTINGS)
   {
-    // Top-left: LESS / minus
+    // Top-left: LESS
     if (isInRect(x, y, 76, 188, 88, 92))
     {
       adjustSelectedShiftRpm(-SHIFT_RPM_STEP);
       return;
     }
 
-    // Top-center: NEXT step
+    // Top-center: NEXT switches between the shift point and the lights-start point
     if (isInRect(x, y, 189, 188, 88, 92))
     {
-      selectedShiftStep++;
-
-      if (selectedShiftStep >= SHIFT_STEP_COUNT)
-      {
-        selectedShiftStep = 0;
-      }
-
+      shiftEditField = shiftEditField == SHIFT_EDIT_SHIFT ? SHIFT_EDIT_START : SHIFT_EDIT_SHIFT;
       redrawUI();
       return;
     }
 
-    // Top-right: MORE / plus
+    // Top-right: MORE
     if (isInRect(x, y, 302, 188, 88, 92))
     {
       adjustSelectedShiftRpm(SHIFT_RPM_STEP);
       return;
     }
 
-    // Bottom-left: SAVE
-    if (isInRect(x, y, 76, 293, 88, 92))
+    // Bottom row, left of center: SAVE
+    if (isInRect(x, y, 132, 293, 88, 92))
     {
       saveShiftLightSettings();
-      currentScreen = SCREEN_RPM;
-      lastGaugeScreen = SCREEN_RPM;
-      redrawUI();
+      openSettings();
       return;
     }
 
-    // Bottom-center: PREV step
-    if (isInRect(x, y, 189, 293, 88, 92))
+    // Bottom row, right of center: BACK (discard changes)
+    if (isInRect(x, y, 246, 293, 88, 92))
     {
-      selectedShiftStep--;
-
-      if (selectedShiftStep < 0)
-      {
-        selectedShiftStep = SHIFT_STEP_COUNT - 1;
-      }
-
-      redrawUI();
-      return;
-    }
-
-    // Bottom-right: BACK
-    if (isInRect(x, y, 302, 293, 88, 92))
-    {
-      currentScreen = SCREEN_RPM;
-      lastGaugeScreen = SCREEN_RPM;
-      redrawUI();
+      loadShiftLightSettings();
+      openSettings();
       return;
     }
   }
@@ -6376,8 +7847,65 @@ void handleSwipe(int dx, int dy, unsigned long duration)
     return;
   }
 
+  // RING page: swipes do nothing, so dragging the slider can't change pages.
+  if (currentScreen == SCREEN_RING_SETUP)
+  {
+    return;
+  }
+
   if (abs(dx) > abs(dy))
   {
+    // SCREENS page: a sideways swipe picks the gauge being edited, in the
+    // same direction as the gauge pages (right to left = next, left to
+    // right = previous), so both walk GAUGE_ORDER the same way.
+    // BACK leaves the page.
+    if (currentScreen == SCREEN_SCREENS_SETUP)
+    {
+      if (dx < 0)
+      {
+        screensEditIndex = (screensEditIndex + 1) % GAUGE_COUNT;
+      }
+      else
+      {
+        screensEditIndex = (screensEditIndex + GAUGE_COUNT - 1) % GAUGE_COUNT;
+      }
+
+      redrawUI();
+      return;
+    }
+
+    // UNITS page: a sideways swipe picks the quantity being edited, same
+    // direction as SCREENS (right to left = next). BACK leaves the page.
+    if (currentScreen == SCREEN_UNITS_SETUP)
+    {
+      if (dx < 0)
+      {
+        unitsEditIndex = (unitsEditIndex + 1) % UNITS_ITEM_COUNT;
+      }
+      else
+      {
+        unitsEditIndex = (unitsEditIndex + UNITS_ITEM_COUNT - 1) % UNITS_ITEM_COUNT;
+      }
+
+      redrawUI();
+      return;
+    }
+
+    // Other Settings sub-pages: a sideways swipe goes back to Settings.
+    // Shift setup discards unsaved changes, like its BACK button.
+    if (currentScreen == SCREEN_BATTERY_SETUP ||
+        currentScreen == SCREEN_SHIFT_SETTINGS ||
+        (currentScreen == SCREEN_BLE_MENU && bleMenuState == BLE_MENU_MAIN))
+    {
+      if (currentScreen == SCREEN_SHIFT_SETTINGS)
+      {
+        loadShiftLightSettings();
+      }
+
+      openSettings();
+      return;
+    }
+
     if (currentScreen == SCREEN_BATTERY ||
         currentScreen == SCREEN_ALL_IN_ONE ||
         currentScreen == SCREEN_RPM ||
@@ -6387,8 +7915,9 @@ void handleSwipe(int dx, int dy, unsigned long duration)
         currentScreen == SCREEN_INTAKE_AIR ||
         currentScreen == SCREEN_AIRFLOW ||
         currentScreen == SCREEN_MPG ||
-        currentScreen == SCREEN_CHRONO ||
-        currentScreen == SCREEN_TPMS)
+        currentScreen == SCREEN_TPMS ||
+        currentScreen == SCREEN_FUEL ||
+        currentScreen == SCREEN_SETTINGS)
     {
       if (dx < 0)
       {
@@ -6403,14 +7932,8 @@ void handleSwipe(int dx, int dy, unsigned long duration)
     return;
   }
 
-  if (dy < 0)
-  {
-    nextRingColor();
-  }
-  else
-  {
-    previousRingColor();
-  }
+  // Up/down swipes do nothing, so a stray swipe while driving can't change
+  // anything. Ring colors are set in Settings -> SCREENS -> RING.
 }
 
 void handleTouch()
@@ -6458,6 +7981,13 @@ void handleTouch()
         }
       }
 
+      // RING page: a touch that starts on the slider drags it.
+      if (currentScreen == SCREEN_RING_SETUP && isInRingSliderZone(touchStartX, touchStartY))
+      {
+        ringSliderDragging = true;
+        dragRingSlider(touchStartX, true);
+      }
+
       Serial.print("Touch start x=");
       Serial.print(touchStartX);
       Serial.print(" y=");
@@ -6467,6 +7997,11 @@ void handleTouch()
     {
       touchLastX = x;
       touchLastY = y;
+
+      if (ringSliderDragging)
+      {
+        dragRingSlider(touchLastX, false);
+      }
     }
 
     unsigned long heldTime = now - touchStartTime;
@@ -6506,6 +8041,20 @@ void handleTouch()
     touchActive = false;
     pendingTouchRelease = false;
     lastUserTouchActivityTime = now;
+
+    // RING page slider released: apply the final position and rebuild the
+    // page so the buttons and labels pick up the new color. Not a tap/swipe.
+    if (ringSliderDragging)
+    {
+      ringSliderDragging = false;
+      dragRingSlider(touchLastX, true);
+      redrawUI();
+
+      longPressTriggered = false;
+      longPressTarget = LONG_TARGET_NONE;
+      repeatButtonType = REPEAT_NONE;
+      return;
+    }
 
     int dx = touchLastX - touchStartX;
     int dy = touchLastY - touchStartY;
@@ -6589,6 +8138,8 @@ void createBlueLineUI()
   // Without this, the boot labels/underline can remain behind transparent gauge layers.
   lv_obj_clean(screenRoot);
   gfx->fillScreen(RGB565_BLACK);
+  bootStatusLabel = nullptr;
+  bootScreenDrawn = false;
 
   ringLayer = nullptr;
   contentLayer = nullptr;
@@ -6612,8 +8163,8 @@ void createBlueLineUI()
   lv_obj_set_style_pad_all(contentLayer, 0, LV_PART_MAIN);
   lv_obj_clear_flag(contentLayer, LV_OBJ_FLAG_SCROLLABLE);
 
-  currentScreen = SCREEN_ALL_IN_ONE;
-  lastGaugeScreen = SCREEN_ALL_IN_ONE;
+  currentScreen = firstShownScreen();
+  lastGaugeScreen = currentScreen;
 
   redrawUI();
 }
@@ -6623,23 +8174,33 @@ void createBlueLineUI()
 // Boot Animation
 // =====================================================
 
-void drawBootAnimation()
+// Boot screen: splash.png full screen, with the original "BlueLine One" title
+// (white text over a blue glow) and the glowing blue line drawn on top of it.
+// The reconnect status appears under the title on the same screen, so startup
+// stays on one image. createBlueLineUI() clears all of it before the gauges.
+
+void drawBootScreenBase()
 {
-  // LVGL boot screen using the Xolonium 48pt font.
-  // Clean straight underline with one white glide from left to right.
   lv_obj_t *bootScreen = lv_screen_active();
   lv_obj_clean(bootScreen);
+  bootStatusLabel = nullptr;
+  bootScreenDrawn = true;
 
   lv_obj_set_style_bg_color(bootScreen, lv_color_hex(0x000000), LV_PART_MAIN);
   lv_obj_set_style_bg_opa(bootScreen, LV_OPA_COVER, LV_PART_MAIN);
 
+  // Full-screen splash image (assets/splash.png, converted to
+  // src/Images/splash_image.c by tools/img2lvgl.py). Created first, so
+  // everything below is drawn over it.
+  lv_obj_t *splash = lv_image_create(bootScreen);
+  lv_image_set_src(splash, &splash_image);
+  lv_obj_center(splash);
+
   const int lineW = 310;
   const int lineH = 4;
   const int lineX = (LCD_WIDTH - lineW) / 2;
-  const int lineY = 280;
-  const int shineW = 42;
+  const int lineY = 350;
 
-  // Soft blue shadow/glow behind the title.
   lv_obj_t *glowLabel = lv_label_create(bootScreen);
   lv_label_set_text(glowLabel, "BlueLine One");
   lv_obj_set_width(glowLabel, LCD_WIDTH);
@@ -6647,18 +8208,16 @@ void drawBootAnimation()
   lv_obj_set_style_text_color(glowLabel, lv_color_hex(0x0095FF), LV_PART_MAIN);
   lv_obj_set_style_text_opa(glowLabel, LV_OPA_50, LV_PART_MAIN);
   lv_obj_set_style_text_align(glowLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_align(glowLabel, LV_ALIGN_CENTER, 3, -35);
+  lv_obj_align(glowLabel, LV_ALIGN_CENTER, 3, -130);
 
-  // White title foreground.
   lv_obj_t *titleLabel = lv_label_create(bootScreen);
   lv_label_set_text(titleLabel, "BlueLine One");
   lv_obj_set_width(titleLabel, LCD_WIDTH);
   lv_obj_set_style_text_font(titleLabel, &Xolonium_pn4D48pt7b, LV_PART_MAIN);
   lv_obj_set_style_text_color(titleLabel, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
   lv_obj_set_style_text_align(titleLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -38);
+  lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -133);
 
-  // Straight neon underline. Radius is 0 on purpose so it does not look bowed/curved.
   lv_obj_t *lineGlowOuter = lv_obj_create(bootScreen);
   lv_obj_set_size(lineGlowOuter, lineW + 24, 10);
   lv_obj_set_pos(lineGlowOuter, lineX - 12, lineY - 3);
@@ -6669,16 +8228,6 @@ void drawBootAnimation()
   lv_obj_set_style_pad_all(lineGlowOuter, 0, LV_PART_MAIN);
   lv_obj_clear_flag(lineGlowOuter, LV_OBJ_FLAG_SCROLLABLE);
 
-  lv_obj_t *lineGlowInner = lv_obj_create(bootScreen);
-  lv_obj_set_size(lineGlowInner, lineW + 10, 6);
-  lv_obj_set_pos(lineGlowInner, lineX - 5, lineY - 1);
-  lv_obj_set_style_bg_color(lineGlowInner, lv_color_hex(0x007C90), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(lineGlowInner, LV_OPA_70, LV_PART_MAIN);
-  lv_obj_set_style_border_width(lineGlowInner, 0, LV_PART_MAIN);
-  lv_obj_set_style_radius(lineGlowInner, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(lineGlowInner, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(lineGlowInner, LV_OBJ_FLAG_SCROLLABLE);
-
   lv_obj_t *blueLine = lv_obj_create(bootScreen);
   lv_obj_set_size(blueLine, lineW, lineH);
   lv_obj_set_pos(blueLine, lineX, lineY);
@@ -6688,116 +8237,46 @@ void drawBootAnimation()
   lv_obj_set_style_radius(blueLine, 0, LV_PART_MAIN);
   lv_obj_set_style_pad_all(blueLine, 0, LV_PART_MAIN);
   lv_obj_clear_flag(blueLine, LV_OBJ_FLAG_SCROLLABLE);
+}
 
-  lv_obj_t *hotLine = lv_obj_create(bootScreen);
-  lv_obj_set_size(hotLine, lineW, 1);
-  lv_obj_set_pos(hotLine, lineX, lineY + 1);
-  lv_obj_set_style_bg_color(hotLine, lv_color_hex(0xAAFFFF), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(hotLine, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_border_width(hotLine, 0, LV_PART_MAIN);
-  lv_obj_set_style_radius(hotLine, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(hotLine, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(hotLine, LV_OBJ_FLAG_SCROLLABLE);
+void showSplashScreen()
+{
+  drawBootScreenBase();
 
-  // White flash: straight rectangle riding directly on top of the underline.
-  lv_obj_t *shine = lv_obj_create(bootScreen);
-  lv_obj_set_size(shine, shineW, 8);
-  lv_obj_set_pos(shine, lineX - shineW, lineY - 2);
-  lv_obj_set_style_bg_color(shine, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(shine, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_border_width(shine, 0, LV_PART_MAIN);
-  lv_obj_set_style_radius(shine, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(shine, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(shine, LV_OBJ_FLAG_SCROLLABLE);
+  unsigned long start = millis();
 
-  // Let the boot logo appear before the single glide.
-  for (int i = 0; i < 20; i++)
+  while (millis() - start < SPLASH_HOLD_MS)
   {
     lv_tick_inc(5);
     lv_timer_handler();
     delay(5);
   }
 
-  // One white flash glide from left to right across the blue line.
-  for (int x = lineX - shineW; x <= lineX + lineW; x += 8)
-  {
-    lv_obj_set_pos(shine, x, lineY - 2);
-
-    lv_tick_inc(5);
-    lv_timer_handler();
-    delay(12);
-  }
-
-  lv_obj_add_flag(shine, LV_OBJ_FLAG_HIDDEN);
-
-  for (int i = 0; i < 45; i++)
-  {
-    lv_tick_inc(5);
-    lv_timer_handler();
-    delay(5);
-  }
-
-  lv_obj_clean(bootScreen);
+  // The boot screen stays up: the reconnect status (if any) is added to it,
+  // and createBlueLineUI() clears it when the gauges start.
 }
 
 
 void showBootReconnectStatus(const char *statusText, uint32_t statusColor)
 {
-  lv_obj_t *bootScreen = lv_screen_active();
-  lv_obj_clean(bootScreen);
+  // Normally the splash is already up; draw it if not.
+  if (!bootScreenDrawn)
+  {
+    drawBootScreenBase();
+  }
 
-  lv_obj_set_style_bg_color(bootScreen, lv_color_hex(0x000000), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(bootScreen, LV_OPA_COVER, LV_PART_MAIN);
+  if (bootStatusLabel == nullptr)
+  {
+    bootStatusLabel = lv_label_create(lv_screen_active());
+    lv_obj_set_width(bootStatusLabel, LCD_WIDTH);
+    lv_obj_set_style_text_font(bootStatusLabel, &Xolonium_pn4D24pt7b, LV_PART_MAIN);
+    lv_obj_set_style_text_align(bootStatusLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_align(bootStatusLabel, LV_ALIGN_CENTER, 0, 150);
+  }
 
-  const int lineW = 310;
-  const int lineH = 4;
-  const int lineX = (LCD_WIDTH - lineW) / 2;
-  const int lineY = 280;
-
-  lv_obj_t *glowLabel = lv_label_create(bootScreen);
-  lv_label_set_text(glowLabel, "BlueLine One");
-  lv_obj_set_width(glowLabel, LCD_WIDTH);
-  lv_obj_set_style_text_font(glowLabel, &Xolonium_pn4D48pt7b, LV_PART_MAIN);
-  lv_obj_set_style_text_color(glowLabel, lv_color_hex(0x0095FF), LV_PART_MAIN);
-  lv_obj_set_style_text_opa(glowLabel, LV_OPA_50, LV_PART_MAIN);
-  lv_obj_set_style_text_align(glowLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_align(glowLabel, LV_ALIGN_CENTER, 3, -50);
-
-  lv_obj_t *titleLabel = lv_label_create(bootScreen);
-  lv_label_set_text(titleLabel, "BlueLine One");
-  lv_obj_set_width(titleLabel, LCD_WIDTH);
-  lv_obj_set_style_text_font(titleLabel, &Xolonium_pn4D48pt7b, LV_PART_MAIN);
-  lv_obj_set_style_text_color(titleLabel, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-  lv_obj_set_style_text_align(titleLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -53);
-
-  lv_obj_t *statusLabel = lv_label_create(bootScreen);
-  lv_label_set_text(statusLabel, statusText);
-  lv_obj_set_width(statusLabel, LCD_WIDTH);
-  lv_obj_set_style_text_font(statusLabel, &Xolonium_pn4D24pt7b, LV_PART_MAIN);
-  lv_obj_set_style_text_color(statusLabel, lv_color_hex(statusColor), LV_PART_MAIN);
-  lv_obj_set_style_text_align(statusLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-  lv_obj_align(statusLabel, LV_ALIGN_CENTER, 0, 22);
-
-  lv_obj_t *lineGlowOuter = lv_obj_create(bootScreen);
-  lv_obj_set_size(lineGlowOuter, lineW + 24, 10);
-  lv_obj_set_pos(lineGlowOuter, lineX - 12, lineY - 3);
-  lv_obj_set_style_bg_color(lineGlowOuter, lv_color_hex(0x003A44), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(lineGlowOuter, LV_OPA_60, LV_PART_MAIN);
-  lv_obj_set_style_border_width(lineGlowOuter, 0, LV_PART_MAIN);
-  lv_obj_set_style_radius(lineGlowOuter, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(lineGlowOuter, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(lineGlowOuter, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_t *blueLine = lv_obj_create(bootScreen);
-  lv_obj_set_size(blueLine, lineW, lineH);
-  lv_obj_set_pos(blueLine, lineX, lineY);
-  lv_obj_set_style_bg_color(blueLine, lv_color_hex(0x00BFFF), LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(blueLine, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_border_width(blueLine, 0, LV_PART_MAIN);
-  lv_obj_set_style_radius(blueLine, 0, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(blueLine, 0, LV_PART_MAIN);
-  lv_obj_clear_flag(blueLine, LV_OBJ_FLAG_SCROLLABLE);
+  // Only the status text changes; the image and title stay as they are.
+  lv_label_set_text(bootStatusLabel, statusText);
+  lv_obj_set_style_text_color(bootStatusLabel, lv_color_hex(statusColor), LV_PART_MAIN);
 
   for (int i = 0; i < 8; i++)
   {
@@ -6849,8 +8328,17 @@ void setup()
   Serial.println();
   Serial.println("BlueLine One v68 Clear Boot Before Gauge");
 
+  // Created before any BLE activity: the notify callback and the connect
+  // code use these from the start.
+  obdLinkMutex = xSemaphoreCreateRecursiveMutex();
+  obdRxMutex = xSemaphoreCreateMutex();
+
   Wire.begin(IIC_SDA, IIC_SCL);
   Wire.setClock(400000);
+
+  // Speaker removed: hold the NS4150B amplifier off.
+  pinMode(PA, OUTPUT);
+  digitalWrite(PA, LOW);
 
   loadSettings();
 
@@ -6874,6 +8362,7 @@ void setup()
   display = lv_display_create(LCD_WIDTH, LCD_HEIGHT);
   lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
   lv_display_set_flush_cb(display, my_disp_flush);
+  lv_display_add_event_cb(display, roundInvalidArea, LV_EVENT_INVALIDATE_AREA, NULL);
 
   lv_display_set_buffers(
     display,
@@ -6883,10 +8372,10 @@ void setup()
     LV_DISPLAY_RENDER_MODE_PARTIAL
   );
 
-  drawBootAnimation();
+  showSplashScreen();
 
   setupTouch();
-  setupChronographButtons();
+  setupHardwareButtons();
 
   runBootAutoReconnect();
 
@@ -6903,19 +8392,28 @@ void setup()
     delay(5);
   }
 
+  // OBD polling runs on core 0; loop() (UI) stays on core 1.
+  xTaskCreatePinnedToCore(
+    obdPollTask,
+    "obdPoll",
+    8192,
+    nullptr,
+    1,
+    &obdPollTaskHandle,
+    0
+  );
+
   Serial.println("Ready");
   Serial.println("Swipe left/right = gauges");
-  Serial.println("Swipe up/down = ring colors");
-  Serial.println("Hold BT symbol 3 sec = BLE menu");
-  Serial.println("Hold gear symbol 3 sec = shift setup");
-  Serial.println("Hold MPH/KPH 3 sec = switch units");
-  Serial.println("Tap +/- = 25 RPM");
-  Serial.println("Hold +/- = 250 RPM repeat");
+  Serial.println("Ring colors: Settings -> SCREENS -> RING (presets, slider, or OFF per screen)");
+  Serial.println("Settings screen (end of rotation): BLE, shift lights, screens, rotate");
+  Serial.println("Units: Settings -> UNITS (speed, temperature, fuel economy, tire pressure, airflow)");
+  Serial.println("MPG screen: hold the value to reset the trip average");
+  Serial.println("Shift setup: tap +/- = 50 RPM, hold = 250 RPM repeat");
   Serial.println("BLE menu: SCAN selects device, RECONNECT uses saved device");
   Serial.println("Live OBD: ATRV battery, 010C RPM, 010D speed");
   Serial.println("BLE profiles: FFE0, FFF0, 18F0, Nordic UART - try all + ATI verification");
   Serial.println("Boot reconnect: only if saved BLE device exists");
-  Serial.println("Chronograph: PWR = start/stop, BOOT = reset, swipe up/down = ring colors");
   Serial.println("Display rotation: hold PWR + BOOT together to toggle stable 0/180-degree inversion (USB left/right mounting)");
   Serial.println("ND2 TPMS: 720 header, DIDs 2A05/2A07/2A06/2A08, live PSI/kPa/BAR decode");
 }
@@ -6928,14 +8426,33 @@ void loop()
 {
   handleTouch();
   handleRepeatButtonHold();
-  handleChronographButtons();
-  updateChronograph();
+  handleHardwareButtons();
   handleAutoReconnect();
+  handleSerialCommands();
 
-  // TPMS debug manages its own CAN header.
-  // Run it before normal polling so 7DF is restored immediately when leaving.
-  pollTpmsDebug();
-  pollObdLiveData();
+  // OBD polling runs in obdPollTask on core 0. Act on what it reported.
+  if (obdLinkLost)
+  {
+    disconnectBle();
+    obdLinkLost = false;
+    redrawUI();
+  }
+
+  if (obdLiveDataChanged)
+  {
+    redrawLiveData();
+  }
+
+  // The fuel screen also polls speed and MAF, for the range.
+  if (currentScreen == SCREEN_MPG || currentScreen == SCREEN_FUEL)
+  {
+    updateAverageMpg();
+  }
+
+  if (demoMode)
+  {
+    applyDemoValues();
+  }
 
   lv_tick_inc(5);
   lv_timer_handler();
