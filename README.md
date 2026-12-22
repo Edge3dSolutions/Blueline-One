@@ -2,13 +2,13 @@
 
 BlueLine One is an open-source, DIY automotive gauge developed by Edge 3D Solutions. Built around the Waveshare ESP32-S3 1.75-inch round AMOLED display, it connects to a compatible Bluetooth Low Energy (BLE) OBD-II adapter to display live vehicle data in a customizable touch interface.
 
-> **Development baseline: v155 — Community firmware update (December 2026).** This release adopts the community-contributed firmware as the foundation for future development. Vehicle compatibility and manufacturer-specific diagnostics remain experimental.
+> **Development baseline: v156 — Community firmware update (December 2026).** This release adopts the community-contributed firmware as the foundation for future development. Vehicle compatibility and manufacturer-specific diagnostics remain experimental.
 
 ## Preview
 
 <!-- Add current gauge screenshots or a demo GIF to assets/ and link them here. -->
 
-## What's New in v155
+## What's New in v156
 
 - FreeRTOS dual-core architecture separating live OBD polling from display rendering and touch handling.
 - Improved redraw pacing, reduced unnecessary ring redraws, and more responsive touch navigation.
