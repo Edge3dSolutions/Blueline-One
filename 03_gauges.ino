@@ -1448,9 +1448,9 @@ float fuelGaugeFraction(float liters)
 
 // Fuel screen: a tall tank-style bar that empties downward. The bar covers
 // the fuel above the reserve, so it is empty when the tank reaches
-// FUEL_RESERVE_LITERS, like the E mark on a fuel gauge. From then on the
-// amount left (liters or gallons, Settings -> UNITS -> FUEL LEVEL) appears
-// under the bar in red.
+// FUEL_RESERVE_LITERS, like the E mark on a fuel gauge. The amount
+// left (liters or gallons, Settings -> UNITS -> FUEL LEVEL) is right of the
+// bar, and once the bar is empty it appears under the bar in red instead.
 void showFuelGauge()
 {
   clearLayer(contentLayer);
@@ -1548,38 +1548,18 @@ void showFuelGauge()
   createLabel(contentLayer, rangeText, &Xolonium_pn4D60pt7b, rangeColor, rangeX, barY + 10);
   createLabel(contentLayer, km ? "KM" : "MI", &Xolonium_pn4D48pt7b, 0xAAAAAA, rangeX, barY + 55);
 
-  // Temporary: the raw ECU value, right of the bar (mirrors RANGE on the
-  // left; the F / E marks sit above and below this height).
-  if (SHOW_FUEL_ECU_RAW)
-  {
-    const int rawX = 140;
-    char rawText[8];
+  // Fuel left, in the FUEL LEVEL unit.
+  const bool gallons = fuelLevelUnitMode == FUEL_LEVEL_UNIT_GAL;
+  const char *unitText = gallons ? "GAL" : "L";
+  const float shown = gallons ? liters / LITERS_PER_US_GALLON : liters;
+  char amountText[24];
 
-    if (fuelEcuRaw >= 0)
-    {
-      snprintf(rawText, sizeof(rawText), "%d", fuelEcuRaw);
-    }
-    else
-    {
-      snprintf(rawText, sizeof(rawText), "--");
-    }
-    
-    // Temporary ECU value used to match the car fuel gauge to this gauge
-    createLabel(contentLayer, rawText, &Xolonium_pn4D60pt7b,
-                fuelEcuRaw >= 0 ? 0xFFFFFF : 0x666666, rawX, barY + 10);
-  }
-
-  // Amount left under the bar: only once the bar is empty (or dashes with
-  // no data). 60pt: "4.8 GAL" is ~260 px, inside the ring at this height.
   if (empty || !hasData)
   {
-    const bool gallons = fuelLevelUnitMode == FUEL_LEVEL_UNIT_GAL;
-    const char *unitText = gallons ? "GAL" : "L";
-    char amountText[24];
-
+    // Bar empty (or dashes with no data): large under the bar.
+    // 60pt: "4.8 GAL" is ~260 px, inside the ring at this height.
     if (hasData)
     {
-      float shown = gallons ? liters / LITERS_PER_US_GALLON : liters;
       snprintf(amountText, sizeof(amountText), "%.1f %s", shown, unitText);
     }
     else
@@ -1589,6 +1569,16 @@ void showFuelGauge()
 
     createLabel(contentLayer, amountText, &Xolonium_pn4D60pt7b,
                 hasData ? 0xFF0000 : 0x666666, 0, 135);
+  }
+  else
+  {
+    // Otherwise right of the bar, mirroring RANGE on the left (the F / E
+    // marks sit above and below this height). 48pt: "10.8" is ~116 px.
+    const int leftX = 140;
+    snprintf(amountText, sizeof(amountText), "%.1f", shown);
+    createLabel(contentLayer, "LEFT", &Xolonium_pn4D32pt7b, 0xAAAAAA, leftX, barY - 35);
+    createLabel(contentLayer, amountText, &Xolonium_pn4D48pt7b, 0xFFFFFF, leftX, barY + 10);
+    createLabel(contentLayer, unitText, &Xolonium_pn4D48pt7b, 0xAAAAAA, leftX, barY + 55);
   }
 }
 

@@ -321,7 +321,7 @@ The firmware uses CAN request header `0x720` for the following manufacturer-spec
 | Rear-right tire pressure | `222A08` |
 | Fuel level | `2261B1` |
 
-The Fuel screen tries Mazda-specific fuel data first and falls back to standard PID `012F` after repeated failures. The firmware assumes a 45 L tank and includes a configurable fuel-bar calibration table, a 5.6 L reserve reference and a temporary raw ECU-value display for calibration. Some calibration points are estimates and require further vehicle testing.
+The Fuel screen tries Mazda-specific fuel data first and falls back to standard PID `012F` after repeated failures. The firmware assumes a 45 L tank and includes a configurable fuel-bar calibration table and a 5.6 L reserve reference. The amount left is shown in US gallons or liters (**Settings → UNITS → FUEL LEVEL**); raw readings are logged to the Serial Monitor for calibration. Some calibration points are estimates and require further vehicle testing.
 
 Instant and average fuel economy are estimated from speed and MAF. Estimated range uses remaining fuel and the saved average fuel economy. These calculations are not factory-calibrated measurements.
 

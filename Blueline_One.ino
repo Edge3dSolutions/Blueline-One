@@ -424,7 +424,7 @@ const unsigned long TPMS_STALE_TIME = 10000;
 // polls speed and MAF like the MPG screen, so the average MPG (and the range
 // shown on the fuel screen) keeps updating there too.
 const float FUEL_TANK_LITERS = 45.0f;            // ND MX-5: 45 L (11.9 US gal)
-const float FUEL_RESERVE_LITERS = 5.6f;          // bar is empty here (1/8 tank); the amount left shows below it
+const float FUEL_RESERVE_LITERS = 5.6f;          // bar is empty here (1/8 tank); the amount left moves below it
 const float FUEL_61B1_LITERS_PER_COUNT = 1.0f;
 const float LITERS_PER_US_GALLON = 3.78541f;
 const int FUEL_61B1_MAX_FAILURES = 3;
@@ -461,14 +461,6 @@ bool fuelScreenActive = false;     // fuel screen was shown on the last poll
 bool fuelLastReadOk = false;
 bool fuelUseStandardPid = false;   // true after 22 61B1 failed; uses 01 2F
 int fuel61B1Failures = 0;
-
-// Temporary (calibration): the Fuel screen also shows the raw value the ECU
-// returned, right of the bar, to compare with the car's gauge without the
-// laptop. "ECU" = the 22 61B1 byte (liters), "2F" = the 01 2F byte (0-255).
-// false = hide it.
-#define SHOW_FUEL_ECU_RAW true
-int fuelEcuRaw = -1;               // -1 = nothing read yet
-bool fuelEcuRawIsPid = false;      // true: from 01 2F
 
 
 // =====================================================
@@ -1211,9 +1203,6 @@ bool parseFuel61B1Response(const String &response)
     return false;
   }
 
-  fuelEcuRaw = raw;
-  fuelEcuRawIsPid = false;
-
   Serial.print("[FUEL] 61B1 raw=");
   Serial.print(raw);
   Serial.print(" -> ");
@@ -1242,9 +1231,6 @@ bool parseFuelPercentResponse(const String &response)
   }
 
   float percent = A * 100.0f / 255.0f;
-
-  fuelEcuRaw = A;
-  fuelEcuRawIsPid = true;
 
   Serial.print("[FUEL] 012F A=");
   Serial.print(A);
