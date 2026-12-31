@@ -100,11 +100,11 @@ BLE connection detection attempts the FFE0, FFF0, 18F0 and Nordic UART GATT prof
 ## Required Software
 
 - Arduino IDE
-- ESP32 board package by Espressif Systems (tested with **3.3.10**)
+- ESP32 board package by Espressif Systems **4.0.0 or newer** (3.x no longer compiles this code)
 - LVGL **9.x**
-- GFX Library for Arduino (Arduino_GFX)
-- SensorLib
-- XPowersLib
+- GFX Library for Arduino (Arduino_GFX), build-checked with 1.7.0
+- SensorLib, build-checked with 0.5.2
+- XPowersLib, build-checked with 0.3.3
 
 Install the board package through Boards Manager and the libraries through Library Manager. BLE, Wire, Preferences and FreeRTOS are supplied by the ESP32 board package; do not install a separate legacy ESP32 BLE library as a substitute.
 
@@ -357,7 +357,9 @@ Use read-only diagnostic requests when testing. Normal polling/broadcast listeni
 
 | Issue | Suggested action |
 |---|---|
-| `BLEDevice.h: No such file or directory` | Select a compatible ESP32-S3 board and verify the Espressif board package is installed. Avoid duplicate legacy BLE libraries. |
+| `BLEDevice.h: No such file or directory` | An older copy of this firmware is being built with board package 4.0.0 or newer, which removed that header. Use the current source. |
+| `BLE.h: No such file or directory` | Update the ESP32 board package to 4.0.0 or newer and select a compatible ESP32-S3 board. |
+| `multiple definition of splash_image` | Delete `splash_image.c` from the main sketch folder. The copy in `src/Images/` is the one to keep. |
 | `QSPI_D0` errors in SensorLib / `SensorBHI260AP.hpp` | Check board selection. The Waveshare 1.91-inch profile produced a macro-name collision with SensorLib during development. Use the tested 1.8-inch profile or the generic ESP32S3 Dev Module. |
 | `dram0_0_seg` overflow / DRAM does not fit | Confirm the board is ESP32-S3, not the original ESP32 Dev Module, and PSRAM is configured appropriately before changing buffer sizes. |
 | Sketch too big / text section exceeds available space | Select Huge APP (3MB No OTA/1MB SPIFFS). |

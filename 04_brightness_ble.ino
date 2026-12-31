@@ -149,7 +149,7 @@ void initBleIfNeeded()
 {
   if (!bleStarted)
   {
-    BLEDevice::init("BlueLine One");
+    BLE.begin("BlueLine One");
     bleStarted = true;
     Serial.println("BLE initialized");
   }
@@ -289,20 +289,20 @@ void scanBleDevices()
 
   Serial.println("Starting BLE scan...");
 
-  BLEScan *scanner = BLEDevice::getScan();
-  scanner->setActiveScan(true);
-  scanner->setInterval(100);
-  scanner->setWindow(80);
+  BLEScan scanner = BLE.getScan();
+  scanner.setActiveScan(true);
+  scanner.setInterval(100);
+  scanner.setWindow(80);
 
-  BLEScanResults *foundDevices = scanner->start(5, false);
-  int count = foundDevices->getCount();
+  BLEScan::Results foundDevices = scanner.startBlocking(5000);
+  int count = foundDevices.size();
 
   Serial.print("BLE devices found: ");
   Serial.println(count);
 
   for (int i = 0; i < count; i++)
   {
-    BLEAdvertisedDevice device = foundDevices->getDevice(i);
+    BLEAdvertisedDevice device = foundDevices.getDevice(i);
     String name = "UNKNOWN";
     if (device.haveName()) name = String(device.getName().c_str());
 
@@ -351,7 +351,7 @@ void scanBleDevices()
   }
 
   sortBleResults();
-  scanner->clearResults();
+  scanner.clearResults();
 
   bleSelectIndex = 0;   // start on the most likely adapter
   bleMenuState = BLE_MENU_SELECT;
@@ -364,15 +364,15 @@ void disconnectBle()
 {
   ObdLinkGuard linkGuard;   // wait for any in-flight poll on core 0
 
-  if (bleClient != nullptr)
+  if (bleClient)
   {
-    if (bleClient->isConnected())
+    if (bleClient.isConnected())
     {
-      bleClient->disconnect();
+      bleClient.disconnect();
     }
   }
 
-  obdCharacteristic = nullptr;
+  obdCharacteristic = BLERemoteCharacteristic();
   obdNotifyReady = false;
   obdInitDone = false;
   bleConnected = false;
@@ -437,18 +437,22 @@ bool waitForObdTestResponse(unsigned long timeoutMs)
 
 bool verifyCurrentObdBleProfile()
 {
-  if (obdCharacteristic == nullptr || obdWriteCharacteristic == nullptr)
+  if (!obdCharacteristic || !obdWriteCharacteristic)
   {
     return false;
   }
 
-  if (!obdCharacteristic->canNotify())
+  if (!obdCharacteristic.canNotify())
   {
     Serial.println("[BLE PROFILE] RX characteristic cannot notify");
     return false;
   }
 
-  obdCharacteristic->registerForNotify(onObdNotify);
+  if (!obdCharacteristic.subscribe(BLESubscription::Notify, onObdNotify))
+  {
+    Serial.println("[BLE PROFILE] Could not enable notifications");
+  }
+
   delay(80);
 
   // First try the normal Write Without Response behavior.
@@ -458,7 +462,7 @@ bool verifyCurrentObdBleProfile()
   String command = "ATI\r";
 
   Serial.println("[BLE PROFILE] Testing ATI with Write Without Response");
-  obdWriteCharacteristic->writeValue(
+  obdWriteCharacteristic.writeValue(
     (uint8_t *)command.c_str(),
     command.length(),
     false
@@ -478,7 +482,7 @@ bool verifyCurrentObdBleProfile()
   obdWriteWithResponse = true;
   clearObdRxBuffer();
 
-  obdWriteCharacteristic->writeValue(
+  obdWriteCharacteristic.writeValue(
     (uint8_t *)command.c_str(),
     command.length(),
     true
@@ -505,7 +509,7 @@ bool tryObdBleProfile(
   bool sharedCharacteristic
 )
 {
-  if (bleClient == nullptr || !bleClient->isConnected())
+  if (!bleClient || !bleClient.isConnected())
   {
     return false;
   }
@@ -514,9 +518,9 @@ bool tryObdBleProfile(
   Serial.print("[BLE PROFILE] Trying ");
   Serial.println(profileName);
 
-  BLERemoteService *service = bleClient->getService(serviceUuid);
+  BLERemoteService service = bleClient.getService(serviceUuid);
 
-  if (service == nullptr)
+  if (!service)
   {
     Serial.print("[BLE PROFILE] ");
     Serial.print(profileName);
@@ -524,9 +528,9 @@ bool tryObdBleProfile(
     return false;
   }
 
-  BLERemoteCharacteristic *notifyChar = service->getCharacteristic(notifyUuid);
+  BLERemoteCharacteristic notifyChar = service.getCharacteristic(notifyUuid);
 
-  if (notifyChar == nullptr)
+  if (!notifyChar)
   {
     Serial.print("[BLE PROFILE] ");
     Serial.print(profileName);
@@ -534,13 +538,13 @@ bool tryObdBleProfile(
     return false;
   }
 
-  BLERemoteCharacteristic *writeChar = notifyChar;
+  BLERemoteCharacteristic writeChar = notifyChar;
 
   if (!sharedCharacteristic)
   {
-    writeChar = service->getCharacteristic(writeUuid);
+    writeChar = service.getCharacteristic(writeUuid);
 
-    if (writeChar == nullptr)
+    if (!writeChar)
     {
       Serial.print("[BLE PROFILE] ");
       Serial.print(profileName);
@@ -549,7 +553,7 @@ bool tryObdBleProfile(
     }
   }
 
-  if (!writeChar->canWrite())
+  if (!writeChar.canWrite())
   {
     Serial.print("[BLE PROFILE] ");
     Serial.print(profileName);
@@ -572,8 +576,8 @@ bool tryObdBleProfile(
     Serial.print(profileName);
     Serial.println(" because ATI did not produce usable data");
 
-    obdCharacteristic = nullptr;
-    obdWriteCharacteristic = nullptr;
+    obdCharacteristic = BLERemoteCharacteristic();
+    obdWriteCharacteristic = BLERemoteCharacteristic();
     connectedBleProfile = "";
     obdWriteWithResponse = false;
     clearObdRxBuffer();
@@ -588,8 +592,8 @@ bool tryObdBleProfile(
 
 bool configureObdBleProfile()
 {
-  obdCharacteristic = nullptr;
-  obdWriteCharacteristic = nullptr;
+  obdCharacteristic = BLERemoteCharacteristic();
+  obdWriteCharacteristic = BLERemoteCharacteristic();
   connectedBleProfile = "";
   obdWriteWithResponse = false;
 
@@ -663,27 +667,27 @@ bool connectToBleResult(int index, int failReturnState)
   Serial.print("Connecting to "); Serial.print(name);
   Serial.print(" at "); Serial.println(address);
 
-  if (bleClient != nullptr)
+  if (bleClient)
   {
-    if (bleClient->isConnected())
+    if (bleClient.isConnected())
     {
-      bleClient->disconnect();
+      bleClient.disconnect();
       delay(200);
     }
-    delete bleClient;
-    bleClient = nullptr;
+
+    bleClient = BLEClient();
   }
 
-  bleClient = BLEDevice::createClient();
-  BLEAddress bleAddress(address.c_str());
+  bleClient = BLE.createClient();
+  BTAddress bleAddress(address.c_str());
 
-  if (!bleClient->connect(bleAddress))
+  if (!bleClient.connect(bleAddress, BLE_CONNECT_TIMEOUT_MS))
   {
     Serial.println("BLE connect failed");
     bleConnected = false;
     obdReady = false;
-    obdCharacteristic = nullptr;
-    obdWriteCharacteristic = nullptr;
+    obdCharacteristic = BLERemoteCharacteristic();
+    obdWriteCharacteristic = BLERemoteCharacteristic();
     connectedBleProfile = "";
     bleConnectMessage = "FAILED";
     bleStatusText = "FAILED";
@@ -708,8 +712,8 @@ bool connectToBleResult(int index, int failReturnState)
     Serial.println("No supported BLE OBD profile found");
     bleConnected = false;
     obdReady = false;
-    obdCharacteristic = nullptr;
-    obdWriteCharacteristic = nullptr;
+    obdCharacteristic = BLERemoteCharacteristic();
+    obdWriteCharacteristic = BLERemoteCharacteristic();
     connectedBleProfile = "";
     bleConnectMessage = "FAILED";
     bleStatusText = "UNSUPPORTED BLE";
@@ -717,9 +721,9 @@ bool connectToBleResult(int index, int failReturnState)
     forceLvglRefresh();
     delay(1200);
 
-    if (bleClient != nullptr && bleClient->isConnected())
+    if (bleClient && bleClient.isConnected())
     {
-      bleClient->disconnect();
+      bleClient.disconnect();
     }
 
     bleMenuState = failReturnState;
@@ -739,16 +743,16 @@ bool connectToBleResult(int index, int failReturnState)
     forceLvglRefresh();
     delay(1200);
 
-    if (bleClient != nullptr && bleClient->isConnected())
+    if (bleClient && bleClient.isConnected())
     {
-      bleClient->disconnect();
+      bleClient.disconnect();
     }
 
     bleConnected = false;
     obdReady = false;
     obdInitDone = false;
-    obdCharacteristic = nullptr;
-    obdWriteCharacteristic = nullptr;
+    obdCharacteristic = BLERemoteCharacteristic();
+    obdWriteCharacteristic = BLERemoteCharacteristic();
     connectedBleProfile = "";
     obdWriteWithResponse = false;
 
@@ -837,28 +841,27 @@ bool connectToSavedBleQuiet()
   Serial.print(" at ");
   Serial.println(savedAddress);
 
-  if (bleClient != nullptr)
+  if (bleClient)
   {
-    if (bleClient->isConnected())
+    if (bleClient.isConnected())
     {
-      bleClient->disconnect();
+      bleClient.disconnect();
       delay(150);
     }
 
-    delete bleClient;
-    bleClient = nullptr;
+    bleClient = BLEClient();
   }
 
-  bleClient = BLEDevice::createClient();
-  BLEAddress bleAddress(savedAddress.c_str());
+  bleClient = BLE.createClient();
+  BTAddress bleAddress(savedAddress.c_str());
 
-  if (!bleClient->connect(bleAddress))
+  if (!bleClient.connect(bleAddress, BLE_CONNECT_TIMEOUT_MS))
   {
     Serial.println("Quiet auto reconnect failed");
     bleConnected = false;
     obdReady = false;
-    obdCharacteristic = nullptr;
-    obdWriteCharacteristic = nullptr;
+    obdCharacteristic = BLERemoteCharacteristic();
+    obdWriteCharacteristic = BLERemoteCharacteristic();
     connectedBleProfile = "";
     obdNotifyReady = false;
     obdInitDone = false;
@@ -877,15 +880,15 @@ bool connectToSavedBleQuiet()
   {
     Serial.println("Quiet auto reconnect: no supported BLE OBD profile found");
 
-    if (bleClient != nullptr && bleClient->isConnected())
+    if (bleClient && bleClient.isConnected())
     {
-      bleClient->disconnect();
+      bleClient.disconnect();
     }
 
     bleConnected = false;
     obdReady = false;
-    obdCharacteristic = nullptr;
-    obdWriteCharacteristic = nullptr;
+    obdCharacteristic = BLERemoteCharacteristic();
+    obdWriteCharacteristic = BLERemoteCharacteristic();
     connectedBleProfile = "";
     obdNotifyReady = false;
     obdInitDone = false;
@@ -906,16 +909,16 @@ bool connectToSavedBleQuiet()
   {
     Serial.println("Quiet auto reconnect: OBD init failed");
 
-    if (bleClient != nullptr && bleClient->isConnected())
+    if (bleClient && bleClient.isConnected())
     {
-      bleClient->disconnect();
+      bleClient.disconnect();
     }
 
     bleConnected = false;
     obdReady = false;
     obdInitDone = false;
-    obdCharacteristic = nullptr;
-    obdWriteCharacteristic = nullptr;
+    obdCharacteristic = BLERemoteCharacteristic();
+    obdWriteCharacteristic = BLERemoteCharacteristic();
     connectedBleProfile = "";
     obdWriteWithResponse = false;
     bleStatusText = "DISCONNECTED";

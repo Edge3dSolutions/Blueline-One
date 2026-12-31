@@ -683,7 +683,7 @@ void canListenParseFrame(String line)
 void pollCanListen()
 {
   if (!bleConnected || !obdReady || !obdInitDone ||
-      obdCharacteristic == nullptr || obdLinkLost)
+      !obdCharacteristic || obdLinkLost)
   {
     canListenActive = false;   // link gone; the adapter is set up again on connect
     return;

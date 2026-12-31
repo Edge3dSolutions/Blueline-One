@@ -10,11 +10,7 @@
 #include <Preferences.h>
 #include <math.h>
 
-#include <BLEDevice.h>
-#include <BLEUtils.h>
-#include <BLEScan.h>
-#include <BLEAdvertisedDevice.h>
-#include <BLEClient.h>
+#include <BLE.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -489,9 +485,11 @@ bool bleConnected = false;
 bool obdReady = false;
 bool bleStarted = false;
 
-BLEClient *bleClient = nullptr;
-BLERemoteCharacteristic *obdCharacteristic = nullptr;      // notify / RX characteristic
-BLERemoteCharacteristic *obdWriteCharacteristic = nullptr; // write / TX characteristic
+// How long a connect attempt may take. The library default is only 5 s.
+const uint32_t BLE_CONNECT_TIMEOUT_MS = 30000;
+BLEClient bleClient;
+BLERemoteCharacteristic obdCharacteristic;      // notify / RX characteristic
+BLERemoteCharacteristic obdWriteCharacteristic; // write / TX characteristic
 
 // =====================================================
 // BLE OBD Profiles
@@ -972,7 +970,7 @@ bool isGaugeScreen();
 void saveNightBrightnessSettings();
 void showNightSetup();
 
-void onObdNotify(BLERemoteCharacteristic *characteristic, uint8_t *data, size_t length, bool isNotify);
+void onObdNotify(BLERemoteCharacteristic &characteristic, const uint8_t *data, size_t length, BLESubscription kind);
 void clearObdRxBuffer();
 bool sendObdCommandRaw(const String &command, bool addCr = true);
 String sendObdCommand(const String &command, unsigned long timeoutMs = 350);
@@ -1077,7 +1075,7 @@ bool parseTpmsResponse(int wheelIndex, const String &response)
 
 void pollTpmsDebug()
 {
-  if (!bleConnected || !obdReady || !obdInitDone || obdCharacteristic == nullptr)
+  if (!bleConnected || !obdReady || !obdInitDone || !obdCharacteristic)
   {
     return;
   }
@@ -1262,7 +1260,7 @@ bool parseFuelPercentResponse(const String &response)
 // normal header, and leaving the screen needs no cleanup.
 void pollFuelLevel()
 {
-  if (!bleConnected || !obdReady || !obdInitDone || obdCharacteristic == nullptr ||
+  if (!bleConnected || !obdReady || !obdInitDone || !obdCharacteristic ||
       currentScreen != SCREEN_FUEL)
   {
     fuelScreenActive = false;
