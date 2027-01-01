@@ -10,11 +10,7 @@
 #include <Preferences.h>
 #include <math.h>
 
-#include <BLEDevice.h>
-#include <BLEUtils.h>
-#include <BLEScan.h>
-#include <BLEAdvertisedDevice.h>
-#include <BLEClient.h>
+#include <BLE.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -28,8 +24,10 @@
 #define BLUELINE_HAS_XPOWERS 1
 
 // =====================================================
-// BlueLine One LVGL Clean v149 BLE Scan Positions Match Main
+// BlueLine One firmware version (also in README.md)
 // =====================================================
+
+#define FIRMWARE_VERSION "2027.01.03"
 
 
 // =====================================================
@@ -205,6 +203,7 @@ const int SHIFT_RPM_HOLD_STEP = 250;
 #define SCREEN_FUEL           18
 #define SCREEN_BATTERY_SETUP  19   // Settings -> BATTERY (battery type)
 #define SCREEN_NIGHT_SETUP    20   // Settings -> NIGHT (night brightness)
+#define SCREEN_PEDALS         21   // clutch / brake / gas bars
 
 // Swipe order of the gauge screens. Settings always follows the last one.
 // Reorder this list to change the rotation. At most 32 entries (bitmask).
@@ -219,7 +218,8 @@ const int GAUGE_ORDER[] = {
   SCREEN_TPMS,
   SCREEN_AIRFLOW,
   SCREEN_MPG,
-  SCREEN_FUEL      // added last so the saved hidden-screen bits of the others keep their places
+  SCREEN_FUEL,
+  SCREEN_PEDALS    // new screens go last so the saved hidden-screen bits of the others keep their places
 };
 const int GAUGE_COUNT = sizeof(GAUGE_ORDER) / sizeof(GAUGE_ORDER[0]);
 
@@ -235,7 +235,8 @@ const char *const GAUGE_NAMES[] = {
   "TPMS",
   "AIRFLOW",
   "MPG",
-  "FUEL"
+  "FUEL",
+  "PEDALS"
 };
 
 // Bit i set = GAUGE_ORDER[i] hidden from the rotation. Saved as "hiddenScreens".
@@ -258,7 +259,7 @@ const int DEMO_INTAKE = 101;    // intake air (Intake Air and All-In-One), shown
 #define UNITS_ITEM_FUEL     2
 #define UNITS_ITEM_TIRE     3
 #define UNITS_ITEM_AIRFLOW  4
-#define UNITS_ITEM_FUEL_LEVEL 5
+#define UNITS_ITEM_FUEL_SCREEN 5
 #define UNITS_ITEM_COUNT    6
 int unitsEditIndex = 0;
 
@@ -300,6 +301,7 @@ int airflowRingColor = RING_CYAN;
 int mpgRingColor = RING_CYAN;
 int tpmsRingColor = RING_CYAN;
 int fuelRingColor = RING_CYAN;
+int pedalsRingColor = RING_CYAN;
 
 // =====================================================
 // Live OBD Values
@@ -307,9 +309,6 @@ int fuelRingColor = RING_CYAN;
 
 float liveBatteryVoltage = 0.0;
 bool hasLiveVoltage = false;
-
-const float BATTERY_MIN_VOLTAGE = 11.8;
-const float BATTERY_MAX_VOLTAGE = 13.6;
 
 // Battery type (Settings -> BATTERY), saved as "batteryType". The battery
 // gauge's 4 bars use resting (engine off) voltages for the type; with the
@@ -357,6 +356,22 @@ bool hasLiveThrottle = false;
 // (All-In-One while listening; see CAN listen).
 int livePedalPermille = 0;
 bool hasLivePedal = false;
+
+// Pedals page (see "Pedal listen" in 06_can_sniff_poll_task.ino), left to
+// right like the real pedals. 0-1000 = 0.0-100.0 %. The clutch is only ever
+// 0 or 1000 (the car reports pressed or not); the brake is really pressure.
+#define PEDAL_CLUTCH 0
+#define PEDAL_BRAKE  1
+#define PEDAL_GAS    2
+#define PEDAL_COUNT  3
+volatile int pedalPagePermille[PEDAL_COUNT] = {0, 0, 0};
+volatile bool pedalPageValid[PEDAL_COUNT] = {false, false, false};
+
+// Raw brake pressure for an empty and a full brake bar. From another owner's
+// car: about 153 at rest, about 415 on a firm press. If a hard stop doesn't
+// fill the bar (or it fills too early), change PEDAL_BRAKE_RAW_FULL.
+const int PEDAL_BRAKE_RAW_ZERO = 156;
+const int PEDAL_BRAKE_RAW_FULL = 412;
 
 int liveIntakeAirTempC = 0;
 bool hasLiveIntakeAirTemp = false;
@@ -424,7 +439,7 @@ const unsigned long TPMS_STALE_TIME = 10000;
 // polls speed and MAF like the MPG screen, so the average MPG (and the range
 // shown on the fuel screen) keeps updating there too.
 const float FUEL_TANK_LITERS = 45.0f;            // ND MX-5: 45 L (11.9 US gal)
-const float FUEL_RESERVE_LITERS = 5.6f;          // bar is empty here (1/8 tank); the amount left shows below it
+const float FUEL_RESERVE_LITERS = 5.6f;          // bar is empty here (1/8 tank); the amount left moves below it
 const float FUEL_61B1_LITERS_PER_COUNT = 1.0f;
 const float LITERS_PER_US_GALLON = 3.78541f;
 const int FUEL_61B1_MAX_FAILURES = 3;
@@ -448,10 +463,14 @@ const unsigned long FUEL_POLL_INTERVAL = 10000;  // fuel level changes slowly
 const unsigned long FUEL_RETRY_INTERVAL = 2000;  // after a failed read
 const unsigned long FUEL_STALE_TIME = 35000;     // ~3 missed reads
 
-#define FUEL_LEVEL_UNIT_GAL 0
-#define FUEL_LEVEL_UNIT_L   1
+// Units on the Fuel screen (Settings -> UNITS -> FUEL SCREEN): range and
+// fuel left together. Separate from the SPEED unit. Saved as "fuelRegion".
+#define FUEL_UNITS_MI_GAL 0   // miles, US gallons
+#define FUEL_UNITS_MI_L 1   // miles, liters
+#define FUEL_UNITS_KM_L 2   // kilometers, liters
+#define FUEL_UNITS_COUNT 3
 
-int fuelLevelUnitMode = FUEL_LEVEL_UNIT_GAL;
+int fuelUnitsMode = FUEL_UNITS_MI_GAL;
 
 float liveFuelLiters = 0.0;
 bool hasLiveFuel = false;
@@ -461,14 +480,6 @@ bool fuelScreenActive = false;     // fuel screen was shown on the last poll
 bool fuelLastReadOk = false;
 bool fuelUseStandardPid = false;   // true after 22 61B1 failed; uses 01 2F
 int fuel61B1Failures = 0;
-
-// Temporary (calibration): the Fuel screen also shows the raw value the ECU
-// returned, right of the bar, to compare with the car's gauge without the
-// laptop. "ECU" = the 22 61B1 byte (liters), "2F" = the 01 2F byte (0-255).
-// false = hide it.
-#define SHOW_FUEL_ECU_RAW true
-int fuelEcuRaw = -1;               // -1 = nothing read yet
-bool fuelEcuRawIsPid = false;      // true: from 01 2F
 
 
 // =====================================================
@@ -489,16 +500,18 @@ bool bleConnected = false;
 bool obdReady = false;
 bool bleStarted = false;
 
-BLEClient *bleClient = nullptr;
-BLERemoteCharacteristic *obdCharacteristic = nullptr;      // notify / RX characteristic
-BLERemoteCharacteristic *obdWriteCharacteristic = nullptr; // write / TX characteristic
+// How long a connect attempt may take. The library default is only 5 s.
+const uint32_t BLE_CONNECT_TIMEOUT_MS = 30000;
+BLEClient bleClient;
+BLERemoteCharacteristic obdCharacteristic;      // notify / RX characteristic
+BLERemoteCharacteristic obdWriteCharacteristic; // write / TX characteristic
 
 // =====================================================
 // BLE OBD Profiles
 // =====================================================
 //
 // Different BLE ELM327-style adapters expose different GATT layouts.
-// BlueLine One v141 automatically tries several common profiles.
+// BlueLine One automatically tries several common profiles.
 //
 // Profile 1: FFE0 / FFE1 shared RX+TX (LELink-style)
 // Profile 2: FFF0 / FFF1 notify / FFF2 write
@@ -672,15 +685,6 @@ const unsigned long OBD_VALUE_HOLD_MS = 1000;      // always hold a missed value
 const int OBD_VALUE_HOLD_MISSES = 3;               // ...or until this many misses in a row
 const unsigned long OBD_VALUE_HOLD_MAX_MS = 3000;  // but never longer than this
 
-#define OBD_POLL_VOLTAGE  0
-#define OBD_POLL_RPM      1
-#define OBD_POLL_SPEED    2
-#define OBD_POLL_COOLANT  3
-#define OBD_POLL_THROTTLE 4
-#define OBD_POLL_INTAKE_AIR 5
-#define OBD_POLL_AIRFLOW    6
-
-int obdPollStep = OBD_POLL_VOLTAGE;
 int mpgPollStep = 0; // 0 = speed, 1 = MAF for Average MPG screen
 
 // All-In-One RPM-priority polling, back to back like the RPM page:
@@ -811,12 +815,27 @@ unsigned long lastLiveRedrawMs = 0;
 unsigned long lastRpmUpdateMs = 0;
 
 // RPM and Speed pages: RPM and speed from the car's own CAN broadcast (ID
-// 0x202, ~40 frames/s) instead of 010C / 010D requests. See "CAN listen" in 06_can_sniff_poll_task.ino.
+// 0x202, ~100 frames/s on an ND2) instead of 010C / 010D requests. See "CAN listen" in 06_can_sniff_poll_task.ino.
 // false = always use 010C requests.
 #define CAN_LISTEN_ENABLED true
 volatile bool canListenActive = false;          // adapter is monitoring 0x202
 volatile uint32_t canFrameIntervalAvgX8 = 0;    // average ms between frames, x8
 volatile bool canFrameIntervalHasValue = false;
+
+// Faster Bluetooth link. The library asks for one exchange every 30-50 ms.
+// Once a page has listened to the car's broadcast for FAST_BLE_AFTER_MS,
+// pollFastBle() asks the adapter for 7.5-15 ms, once per connection. If it
+// says no, the link stays up at the normal speed.
+const unsigned long FAST_BLE_AFTER_MS = 1000;
+const unsigned long FAST_BLE_DROP_MS = 15000;    // link lost this soon after asking: don't ask again
+const uint16_t FAST_BLE_MIN_INTERVAL = 6;        // x 1.25 ms = 7.5 ms
+const uint16_t FAST_BLE_MAX_INTERVAL = 12;       // x 1.25 ms = 15 ms
+const uint16_t FAST_BLE_TIMEOUT = 256;           // x 10 ms, same as the library's
+volatile unsigned long fastBleRequestMs = 0;     // when we asked on this connection, 0 = not yet
+volatile bool fastBleBlocked = false;            // dropped the link once; until restart
+
+const int OBD_LATENCY_LABEL_Y = 188;
+const int PEDALS_LATENCY_LABEL_Y = 186;          // two lines
 
 // RPM page objects, kept so new readings update the page in place (only the
 // dots that change and the number) instead of rebuilding it. Valid while
@@ -839,6 +858,21 @@ lv_obj_t *allInOneRpmValueLabel = nullptr;
 lv_obj_t *allInOneLatencyLabel = nullptr;   // nullptr = page built without it
 bool allInOneBuiltWithPedal = false;        // PEDAL % (true) or TPS % title
 bool allInOnePageBuilt = false;
+
+// Pedals page objects, kept the same way (updatePedalsInPlace).
+lv_obj_t *pedalFills[PEDAL_COUNT];
+lv_obj_t *pedalValueLabels[PEDAL_COUNT];
+lv_obj_t *pedalsLatencyLabel = nullptr;     // nullptr = page built without it
+int pedalFillHeight[PEDAL_COUNT];
+bool pedalsPageBuilt = false;
+
+volatile bool pedalListenActive = false;    // adapter is monitoring for the Pedals page
+// How the Pedals page listens, best way first (see "Pedal listen"), and why
+// better ways were given up (R, O, X, N; 0 = not given up).
+const char PEDAL_WAY_LETTERS[] = "LMPT";
+volatile int pedalListenWay = 0;
+volatile char pedalWayFail[4] = {0, 0, 0, 0};
+volatile int pedalFramesPerSec[PEDAL_COUNT] = {0, 0, 0};
 
 // Non-RPM gauge screens can alternate RPM with their own PID (see
 // screenNeedsRpmInterleave; currently off, the shift alert is only on
@@ -865,6 +899,8 @@ void showAirflowGauge();
 void showMpgGauge();
 void showTpmsGauge();
 void showFuelGauge();
+void showPedalsGauge();
+bool updatePedalsInPlace();
 void showBleMenu();
 void showShiftSettings();
 
@@ -887,8 +923,6 @@ void handleHardwareButtons();
 void toggleDisplayRotation();
 void applyDisplayRotation();
 void saveDisplayRotationSettings();
-float getLiveSpeedMph();
-float getCurrentMpgEstimate(bool &hasMpg);
 bool calculateAverageMpg(float &mpgOut);
 void updateAverageMpg();
 void resetAverageMpg();
@@ -901,7 +935,7 @@ void saveMpgUnitSettings();
 void saveAirflowUnitSettings();
 void saveCoolantUnitSettings();
 void saveIntakeAirUnitSettings();
-void saveFuelLevelUnitSettings();
+void saveFuelUnitsSettings();
 void saveBatteryTypeSettings();
 void showBatterySetup();
 void saveTpmsUnitSettings();
@@ -933,7 +967,6 @@ uint32_t getThrottleColor(int percent, bool hasData);
 void drawAllInOneDivider();
 void drawCoolantIcon(uint32_t iconColor);
 void drawIntakeAirIcon(uint32_t iconColor);
-void drawAirflowIcon(uint32_t iconColor);
 void drawTpmsTire(int x, int y, const char *cornerLabel, float psi, bool hasData, uint32_t color);
 uint32_t getTpmsColor(float psi, bool hasData);
 uint32_t getTpmsStatusLineColor(float psi, bool hasData);
@@ -972,7 +1005,7 @@ bool isGaugeScreen();
 void saveNightBrightnessSettings();
 void showNightSetup();
 
-void onObdNotify(BLERemoteCharacteristic *characteristic, uint8_t *data, size_t length, bool isNotify);
+void onObdNotify(BLERemoteCharacteristic &characteristic, const uint8_t *data, size_t length, BLESubscription kind);
 void clearObdRxBuffer();
 bool sendObdCommandRaw(const String &command, bool addCr = true);
 String sendObdCommand(const String &command, unsigned long timeoutMs = 350);
@@ -1077,7 +1110,7 @@ bool parseTpmsResponse(int wheelIndex, const String &response)
 
 void pollTpmsDebug()
 {
-  if (!bleConnected || !obdReady || !obdInitDone || obdCharacteristic == nullptr)
+  if (!bleConnected || !obdReady || !obdInitDone || !obdCharacteristic)
   {
     return;
   }
@@ -1211,9 +1244,6 @@ bool parseFuel61B1Response(const String &response)
     return false;
   }
 
-  fuelEcuRaw = raw;
-  fuelEcuRawIsPid = false;
-
   Serial.print("[FUEL] 61B1 raw=");
   Serial.print(raw);
   Serial.print(" -> ");
@@ -1243,9 +1273,6 @@ bool parseFuelPercentResponse(const String &response)
 
   float percent = A * 100.0f / 255.0f;
 
-  fuelEcuRaw = A;
-  fuelEcuRawIsPid = true;
-
   Serial.print("[FUEL] 012F A=");
   Serial.print(A);
   Serial.print(" -> ");
@@ -1262,7 +1289,7 @@ bool parseFuelPercentResponse(const String &response)
 // normal header, and leaving the screen needs no cleanup.
 void pollFuelLevel()
 {
-  if (!bleConnected || !obdReady || !obdInitDone || obdCharacteristic == nullptr ||
+  if (!bleConnected || !obdReady || !obdInitDone || !obdCharacteristic ||
       currentScreen != SCREEN_FUEL)
   {
     fuelScreenActive = false;
@@ -1332,6 +1359,10 @@ void pollObdLiveData();
 void pollCanListen();
 void stopCanListen();
 void resetCanListen();
+void pollPedalListen();
+void stopPedalListen();
+void resetPedalListen();
+void clearPedalPageValues();
 void stopObdMonitor();
 bool updateRpmGaugeInPlace();
 int shownSpeedFromKph(float kph);
@@ -1358,28 +1389,6 @@ void parseMafAirflow(const String &response);
 void pollTpmsDebug();
 bool parseTpmsResponse(int wheelIndex, const String &response);
 int hexByteToInt(const String &token);
-
-lv_obj_t *createButton(
-  lv_obj_t *parent,
-  const char *text,
-  int x,
-  int y,
-  int w,
-  int h,
-  uint32_t borderColor,
-  uint32_t textColor
-);
-
-lv_obj_t *createBigButton(
-  lv_obj_t *parent,
-  const char *text,
-  int x,
-  int y,
-  int w,
-  int h,
-  uint32_t borderColor,
-  uint32_t textColor
-);
 
 lv_obj_t *createCircleMenuButton(
   lv_obj_t *parent,

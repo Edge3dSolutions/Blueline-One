@@ -59,6 +59,7 @@ int getRingColorForScreen(int screen)
     case SCREEN_MPG:        return mpgRingColor;
     case SCREEN_TPMS:       return tpmsRingColor;
     case SCREEN_FUEL:       return fuelRingColor;
+    case SCREEN_PEDALS:     return pedalsRingColor;
     default:                return batteryRingColor;
   }
 }
@@ -81,6 +82,7 @@ void applyRingColorForScreen(int screen, int colorMode)
     case SCREEN_MPG:        mpgRingColor = colorMode;       break;
     case SCREEN_TPMS:       tpmsRingColor = colorMode;      break;
     case SCREEN_FUEL:       fuelRingColor = colorMode;      break;
+    case SCREEN_PEDALS:     pedalsRingColor = colorMode;    break;
     default:                batteryRingColor = colorMode;   break;
   }
 }
@@ -446,8 +448,8 @@ void drawShiftLights(int rpm, bool showLights, int arcStyle, ShiftDotObjects *ke
 // It clears once RPM drops SHIFT_ALERT_HYSTERESIS below the shift point, so
 // hovering right at the shift point does not flicker.
 
-// RPM as shown in numbers: rounded to 10. 0x202 gives a new value 40 times
-// a second, and an exact last digit just flickers. The dots and the shift
+// RPM as shown in numbers: rounded to 10. 0x202 gives a new value up to
+// 100 times a second, and an exact last digit just flickers. The dots and the shift
 // alert still use the exact RPM. Demo keeps 8888 (widest number).
 int displayedRpm(int rpm)
 {

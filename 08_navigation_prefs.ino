@@ -48,6 +48,10 @@ void drawCurrentScreen()
       showFuelGauge();
       break;
 
+    case SCREEN_PEDALS:
+      showPedalsGauge();
+      break;
+
     case SCREEN_BLE_MENU:
       showBleMenu();
       break;
@@ -97,18 +101,54 @@ void drawCurrentScreen()
   {
     allInOneLatencyLabel = latencyLabel;
   }
+  else if (currentScreen == SCREEN_PEDALS && pedalsPageBuilt)
+  {
+    pedalsLatencyLabel = latencyLabel;
+  }
 }
 
 // Text and color of the latency label; false = no label on this page.
 // While a page listens to the car's broadcast (CAN listen) there is no
 // request round trip: the label shows the average time between frames
-// instead (~25 ms on the ND), in the same "xx ms" form.
+// instead (~10 ms on an ND2), in the same "xx ms" form.
 bool obdLatencyLabelText(char *text, size_t size, uint32_t *color)
 {
   if (!showObdLatency || !isGaugeScreen() || demoMode ||
       !bleConnected || !obdReady || !obdInitDone)
   {
     return false;
+  }
+
+  // Pedals page: the way of listening (L, M, P or T) with readings per second
+  // for clutch / brake / gas, then why better ways were given up, e.g.
+  // "T 1/2/3" and "LR MR PR". Letters: see "Pedal listen" in
+  // 06_can_sniff_poll_task.ino.
+  if (currentScreen == SCREEN_PEDALS)
+  {
+    if (pedalListenActive)
+    {
+      const int way = pedalListenWay;
+      int used = snprintf(text, size, "%c %d/%d/%d", PEDAL_WAY_LETTERS[way],
+                          pedalFramesPerSec[PEDAL_CLUTCH], pedalFramesPerSec[PEDAL_BRAKE],
+                          pedalFramesPerSec[PEDAL_GAS]);
+
+      for (int i = 0; i < way && used < (int)size; i++)
+      {
+        const char why = pedalWayFail[i];
+        if (why != 0)
+        {
+          used += snprintf(text + used, size - used, "%c%c%c",
+                           strchr(text, '\n') == nullptr ? '\n' : ' ', PEDAL_WAY_LETTERS[i], why);
+        }
+      }
+      *color = 0xAAAAAA;
+    }
+    else
+    {
+      snprintf(text, size, "NO DATA");
+      *color = 0x555555;
+    }
+    return true;
   }
 
   if (canListenActive)   // only on the RPM, Speed and All-In-One pages
@@ -147,7 +187,7 @@ bool obdLatencyLabelText(char *text, size_t size, uint32_t *color)
 // It is redrawn with the page on every poll, so it follows the average.
 lv_obj_t *drawObdLatencyLabel()
 {
-  char text[16];
+  char text[32];
   uint32_t color;
 
   if (!obdLatencyLabelText(text, sizeof(text), &color))
@@ -155,7 +195,12 @@ lv_obj_t *drawObdLatencyLabel()
     return nullptr;
   }
 
-  return createLabel(contentLayer, text, &Xolonium_pn4D24pt7b, color, 0, 188);
+  if (currentScreen == SCREEN_PEDALS)   // up to two lines, so smaller
+  {
+    return createLabel(contentLayer, text, &Xolonium_pn4D18pt7b, color, 0, PEDALS_LATENCY_LABEL_Y);
+  }
+
+  return createLabel(contentLayer, text, &Xolonium_pn4D24pt7b, color, 0, OBD_LATENCY_LABEL_Y);
 }
 
 void saveObdLatencySettings()
@@ -207,7 +252,8 @@ void redrawLiveData()
     // they show every reading; the limit is for full page rebuilds.
     bool inPlace = !alertNow &&
                    ((currentScreen == SCREEN_RPM && rpmPageBuilt) ||
-                    (currentScreen == SCREEN_ALL_IN_ONE && allInOnePageBuilt));
+                    (currentScreen == SCREEN_ALL_IN_ONE && allInOnePageBuilt) ||
+                    (currentScreen == SCREEN_PEDALS && pedalsPageBuilt));
 
     if (!inPlace && millis() - lastLiveRedrawMs < LIVE_REDRAW_MIN_MS)
     {
@@ -233,7 +279,7 @@ void redrawLiveData()
   {
     showShiftAlert();   // only redraws when the RPM value changed
   }
-  else if (!updateRpmGaugeInPlace() && !updateAllInOneInPlace())   // changed parts only
+  else if (!updateRpmGaugeInPlace() && !updateAllInOneInPlace() && !updatePedalsInPlace())   // changed parts only
   {
     drawCurrentScreen();
   }
@@ -366,13 +412,16 @@ void loadSettings()
   mpgRingColor = prefs.getInt("mpgRing", RING_CYAN);
   tpmsRingColor = prefs.getInt("tpmsRing", RING_CYAN);
   fuelRingColor = prefs.getInt("fuelRing", RING_CYAN);
+  pedalsRingColor = prefs.getInt("pedalsRing", RING_CYAN);
   speedUnitMode = prefs.getInt("speedUnit", SPEED_UNIT_MPH);
   mpgUnitMode = prefs.getInt("mpgUnit", MPG_UNIT_MPG);
   airflowUnitMode = prefs.getInt("airflowUnit", AIRFLOW_UNIT_GPS);
   coolantUnitMode = prefs.getInt("coolantUnit", TEMP_UNIT_F);
   intakeAirUnitMode = prefs.getInt("intakeUnit", TEMP_UNIT_F);
   tpmsUnitMode = prefs.getInt("tpmsUnit", TPMS_UNIT_PSI);
-  fuelLevelUnitMode = prefs.getInt("fuelLvlUnit", FUEL_LEVEL_UNIT_GAL);
+  fuelUnitsMode = prefs.getInt("fuelRegion", -1);
+  // Before FUEL SCREEN: 0 = gallons, 1 = liters, with range in the speed unit.
+  const int oldFuelLevelUnit = prefs.getInt("fuelLvlUnit", 0);
   batteryType = prefs.getInt("batteryType", BATTERY_TYPE_LEAD_ACID);
   nightBrightnessPercent = prefs.getInt("nightBright", 40);
   displayRotationMode = prefs.getInt("displayRot", DISPLAY_ROTATION_NORMAL);
@@ -410,6 +459,7 @@ void loadSettings()
   mpgRingColor = wrapRingColor(mpgRingColor);
   tpmsRingColor = wrapRingColor(tpmsRingColor);
   fuelRingColor = wrapRingColor(fuelRingColor);
+  pedalsRingColor = wrapRingColor(pedalsRingColor);
 
   // Older settings stored "ring off" as the color itself. Move it to
   // ringOffMask and give the ring a color to come back with.
@@ -430,9 +480,19 @@ void loadSettings()
     saveScreenSettings();
   }
 
-  if (fuelLevelUnitMode != FUEL_LEVEL_UNIT_GAL && fuelLevelUnitMode != FUEL_LEVEL_UNIT_L)
+  // First start with this setting: carry the old units over and save, so a
+  // later SPEED change can't alter the Fuel screen. Gallons become MI / GAL.
+  if (fuelUnitsMode < 0 || fuelUnitsMode >= FUEL_UNITS_COUNT)
   {
-    fuelLevelUnitMode = FUEL_LEVEL_UNIT_GAL;
+    if (oldFuelLevelUnit == 1)
+    {
+      fuelUnitsMode = speedUnitMode == SPEED_UNIT_KPH ? FUEL_UNITS_KM_L : FUEL_UNITS_MI_L;
+    }
+    else
+    {
+      fuelUnitsMode = FUEL_UNITS_MI_GAL;
+    }
+    saveFuelUnitsSettings();
   }
 
   if (batteryType < 0 || batteryType >= BATTERY_TYPE_COUNT)
@@ -507,6 +567,7 @@ void saveRingSettings()
   prefs.putInt("mpgRing", mpgRingColor);
   prefs.putInt("tpmsRing", tpmsRingColor);
   prefs.putInt("fuelRing", fuelRingColor);
+  prefs.putInt("pedalsRing", pedalsRingColor);
 
   prefs.end();
 }
@@ -553,10 +614,10 @@ void saveTpmsUnitSettings()
   prefs.end();
 }
 
-void saveFuelLevelUnitSettings()
+void saveFuelUnitsSettings()
 {
   prefs.begin("blueline", false);
-  prefs.putInt("fuelLvlUnit", fuelLevelUnitMode);
+  prefs.putInt("fuelRegion", fuelUnitsMode);
   prefs.end();
 }
 

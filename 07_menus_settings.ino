@@ -367,7 +367,7 @@ const char *getUnitsItemName(int item)
     case UNITS_ITEM_FUEL:    return "FUEL ECONOMY";
     case UNITS_ITEM_TIRE:    return "TIRE PRESSURE";
     case UNITS_ITEM_AIRFLOW: return "AIRFLOW";
-    case UNITS_ITEM_FUEL_LEVEL: return "FUEL LEVEL";
+    case UNITS_ITEM_FUEL_SCREEN: return "FUEL SCREEN";
   }
   return "";
 }
@@ -387,8 +387,9 @@ const char *getUnitsItemValue(int item)
              tpmsUnitMode == TPMS_UNIT_BAR ? "BAR" : "PSI";
     case UNITS_ITEM_AIRFLOW:
       return airflowUnitMode == AIRFLOW_UNIT_LPS ? "L/s" : "g/s";
-    case UNITS_ITEM_FUEL_LEVEL:
-      return fuelLevelUnitMode == FUEL_LEVEL_UNIT_L ? "LITERS" : "GALLONS";
+    case UNITS_ITEM_FUEL_SCREEN:
+      return fuelUnitsMode == FUEL_UNITS_KM_L ? "KM / L" :
+             fuelUnitsMode == FUEL_UNITS_MI_L ? "MI / L" : "MI / GAL";
   }
   return "";
 }
@@ -437,9 +438,9 @@ void cycleUnitsItem(int item)
       saveAirflowUnitSettings();
       break;
 
-    case UNITS_ITEM_FUEL_LEVEL:
-      fuelLevelUnitMode = fuelLevelUnitMode == FUEL_LEVEL_UNIT_GAL ? FUEL_LEVEL_UNIT_L : FUEL_LEVEL_UNIT_GAL;
-      saveFuelLevelUnitSettings();
+    case UNITS_ITEM_FUEL_SCREEN:
+      fuelUnitsMode = (fuelUnitsMode + 1) % FUEL_UNITS_COUNT;
+      saveFuelUnitsSettings();
       break;
   }
 
