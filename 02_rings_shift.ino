@@ -14,7 +14,7 @@ int wrapRingColor(int colorMode)
 
   if (colorMode < 0)
   {
-    return RING_COLOR_COUNT - 1;
+    return RING_CYAN;
   }
 
   if (colorMode >= RING_COLOR_COUNT)
@@ -47,6 +47,12 @@ int getRingColorForScreen(int screen)
     return RING_OFF;
   }
 
+  return getStoredRingColor(screen);
+}
+
+// The gauge's ring color even while its ring is off.
+int getStoredRingColor(int screen)
+{
   switch (screen)
   {
     case SCREEN_ALL_IN_ONE: return allInOneRingColor;
@@ -154,6 +160,7 @@ uint32_t getRingGlowColor(int mode)
     case RING_MAGENTA:   return 0x400040;
     case RING_SYNTHWAVE: return 0x201040;
     case RING_OFF:       return 0x000000;
+    case RING_WHITE:     return 0x404040;
     case RING_CYAN:
     default:             return 0x004A55;
   }
@@ -172,10 +179,43 @@ uint32_t getRingMainColor(int mode)
     case RING_PURPLE:    return 0x8000FF;
     case RING_MAGENTA:   return 0xFF00FF;
     case RING_SYNTHWAVE: return 0xFF00FF;
+    case RING_WHITE:     return 0xFFFFFF;
     case RING_OFF:       return 0xB0B0B0;   // ring is hidden, but buttons/labels still use this color
     case RING_CYAN:
     default:             return 0x00FFFF;
   }
+}
+
+// Color of titles and numbers: like the ring colors. RING_OFF, saved by an
+// earlier test build, also means white.
+uint32_t textColorFromMode(int mode)
+{
+  return mode == RING_OFF ? 0xFFFFFF : getRingMainColor(mode);
+}
+
+// Gauges whose numbers have a color of their own choice. Coolant, Intake Air,
+// Battery, TPMS and Fuel color theirs by the reading.
+bool gaugeHasNumberColor(int screen)
+{
+  switch (screen)
+  {
+    case SCREEN_ALL_IN_ONE:
+    case SCREEN_RPM:
+    case SCREEN_SPEED:
+    case SCREEN_THROTTLE:
+    case SCREEN_AIRFLOW:
+    case SCREEN_MPG:
+    case SCREEN_PEDALS:
+      return true;
+  }
+  return false;
+}
+
+// Number color of the gauge being shown.
+uint32_t getNumberColor()
+{
+  int gaugeIndex = gaugeOrderIndex(currentScreen);
+  return gaugeIndex >= 0 ? textColorFromMode(numberColors[gaugeIndex]) : 0xFFFFFF;
 }
 
 uint32_t getRingHighlightColor(int mode)
@@ -191,6 +231,7 @@ uint32_t getRingHighlightColor(int mode)
     case RING_PURPLE:    return 0xC080FF;
     case RING_MAGENTA:   return 0xFFAAFF;
     case RING_SYNTHWAVE: return 0x00FFFF;
+    case RING_WHITE:
     case RING_OFF:       return 0xFFFFFF;
     case RING_CYAN:
     default:             return 0xAAFFFF;
@@ -210,6 +251,7 @@ uint32_t getRingInnerColor(int mode)
     case RING_PURPLE:    return 0x400088;
     case RING_MAGENTA:   return 0x880088;
     case RING_SYNTHWAVE: return 0x8000FF;
+    case RING_WHITE:     return 0x8C8C8C;
     case RING_OFF:       return 0x707070;   // ring is hidden, but buttons/labels still use this color
     case RING_CYAN:
     default:             return 0x0095FF;

@@ -297,7 +297,7 @@ void setup()
 
   Serial.println("Ready");
   Serial.println("Swipe left/right = gauges");
-  Serial.println("Ring colors: Settings -> SCREENS -> RING (presets, slider, or OFF per screen)");
+  Serial.println("Ring colors: Settings -> SCREENS -> RING (on/off, presets and slider per screen)");
   Serial.println("Settings screen (end of rotation): BLE, shift lights, screens, rotate");
   Serial.println("Units: Settings -> UNITS (speed, temperature, fuel economy, tire pressure, airflow)");
   Serial.println("MPG screen: hold the value to reset the trip average");

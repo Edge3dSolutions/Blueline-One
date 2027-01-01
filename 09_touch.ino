@@ -110,7 +110,7 @@ void triggerLongPressTarget()
 }
 
 // =====================================================
-// Repeat Hold for Shift + / -
+// Repeat Hold for Shift + / - and the color pages' PREV / NEXT
 // =====================================================
 
 void handleRepeatButtonHold()
@@ -122,7 +122,7 @@ void handleRepeatButtonHold()
     return;
   }
 
-  if (currentScreen != SCREEN_SHIFT_SETTINGS)
+  if (currentScreen != SCREEN_SHIFT_SETTINGS && currentScreen != SCREEN_RING_SETUP)
   {
     repeatButtonActive = false;
     repeatButtonType = REPEAT_NONE;
@@ -135,6 +135,21 @@ void handleRepeatButtonHold()
   }
 
   unsigned long now = millis();
+
+  if (currentScreen == SCREEN_RING_SETUP)
+  {
+    if (pendingTouchRelease) return;   // finger lifted: stop exactly here
+
+    const bool due = repeatButtonActive ? now - repeatButtonLastTime >= RING_SLIDER_REPEAT_MS
+                                        : now - touchStartTime >= REPEAT_BUTTON_DELAY;
+    if (due)
+    {
+      repeatButtonActive = true;
+      repeatButtonLastTime = now;
+      stepRingSlider(repeatButtonType == REPEAT_PLUS ? 1 : -1);
+    }
+    return;
+  }
 
   if (!repeatButtonActive)
   {
@@ -497,27 +512,35 @@ void handleTap(int x, int y)
       return;
     }
 
-    // RING on / off (saved immediately)
+    // RING: ring on / off and color of the gauge being edited
     if (isInRect(x, y, SCREENS_BTN_CENTER_X - 44, topRectY, 88, 92))
     {
-      ringOffMask ^= (1UL << screensEditIndex);
-      saveScreenSettings();
-      redrawUI();
+      openRingSetup(COLOR_PAGE_RING);
       return;
     }
 
-    // COLOR: ring color page for the gauge being edited (only while the ring is on)
+    // TITLE: title color of the gauge being edited (All-In-One has no title)
     if (isInRect(x, y, SCREENS_BTN_RIGHT_X - 44, topRectY, 88, 92))
     {
-      if ((ringOffMask & (1UL << screensEditIndex)) == 0)
+      if (GAUGE_ORDER[screensEditIndex] != SCREEN_ALL_IN_ONE)
       {
-        openRingSetup();
+        openRingSetup(COLOR_PAGE_TITLE);
       }
       return;
     }
 
-    // BACK (centered in the bottom row)
-    if (isInRect(x, y, SCREENS_BTN_CENTER_X - 44, bottomRectY, 88, 92))
+    // NUMBERS: number color, for the gauges that don't color theirs by the reading
+    if (isInRect(x, y, SCREENS_BTN_NUMBERS_X - 44, bottomRectY, 88, 92))
+    {
+      if (gaugeHasNumberColor(GAUGE_ORDER[screensEditIndex]))
+      {
+        openRingSetup(COLOR_PAGE_NUMBERS);
+      }
+      return;
+    }
+
+    // BACK
+    if (isInRect(x, y, SCREENS_BTN_BACK_X - 44, bottomRectY, 88, 92))
     {
       openSettings();
       return;
@@ -535,13 +558,23 @@ void handleTap(int x, int y)
 
     if (isInRect(x, y, RING_PAGE_PREV_X - 44, arrowRectY, 88, 92))
     {
-      stepRingPreset(-1);
+      stepRingSlider(-1);
+      redrawUI();
+      return;
+    }
+
+    // Ring on / off: 78 wide, the space between PREV and NEXT
+    if (colorPageTarget == COLOR_PAGE_RING &&
+        isInRect(x, y, RING_PAGE_ONOFF_X - 38, arrowRectY, 76, 92))
+    {
+      toggleRingPageOnOff();
       return;
     }
 
     if (isInRect(x, y, RING_PAGE_NEXT_X - 44, arrowRectY, 88, 92))
     {
-      stepRingPreset(1);
+      stepRingSlider(1);
+      redrawUI();
       return;
     }
 
@@ -768,6 +801,21 @@ void handleTouch()
         }
       }
 
+      // Color pages: holding PREV / NEXT keeps moving the slider.
+      if (currentScreen == SCREEN_RING_SETUP)
+      {
+        const int arrowRectY = RING_PAGE_ARROW_Y - 37;
+
+        if (isInRect(touchStartX, touchStartY, RING_PAGE_PREV_X - 44, arrowRectY, 88, 92))
+        {
+          repeatButtonType = REPEAT_MINUS;
+        }
+        else if (isInRect(touchStartX, touchStartY, RING_PAGE_NEXT_X - 44, arrowRectY, 88, 92))
+        {
+          repeatButtonType = REPEAT_PLUS;
+        }
+      }
+
       // RING page: a touch that starts on the slider drags it.
       if (currentScreen == SCREEN_RING_SETUP && isInRingSliderZone(touchStartX, touchStartY))
       {
@@ -867,6 +915,12 @@ void handleTouch()
     if (repeatButtonActive)
     {
       Serial.println("Release after repeat hold");
+
+      // Color pages: the buttons pick up the new color now.
+      if (currentScreen == SCREEN_RING_SETUP)
+      {
+        redrawUI();
+      }
 
       repeatButtonActive = false;
       repeatButtonType = REPEAT_NONE;

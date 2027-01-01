@@ -197,6 +197,17 @@ lv_obj_t *createLabel(
   return label;
 }
 
+// Headline of every gauge and settings page: one size, the color
+// picked for that gauge (see titleColors), and one height unless
+// the page has no room for it there.
+const int HEADLINE_Y = -120;
+const int MENU_HEADLINE_Y = -130;   // settings pages: a little more room below
+
+lv_obj_t *createHeadline(const char *text, int y)
+{
+  return createLabel(contentLayer, text, &Xolonium_pn4D48pt7b, getTitleColor(), 0, y);
+}
+
 lv_obj_t *createCircleMenuButton(
   lv_obj_t *parent,
   const char *symbol,

@@ -27,7 +27,7 @@
 // BlueLine One firmware version (also in README.md)
 // =====================================================
 
-#define FIRMWARE_VERSION "2027.01.03"
+#define FIRMWARE_VERSION "2027.01.04"
 
 
 // =====================================================
@@ -199,7 +199,7 @@ const int SHIFT_RPM_HOLD_STEP = 250;
 #define SCREEN_SETTINGS       14   // in the swipe rotation after the last gauge
 #define SCREEN_SCREENS_SETUP  15
 #define SCREEN_UNITS_SETUP    16
-#define SCREEN_RING_SETUP     17   // Settings -> SCREENS -> RING (ring color page)
+#define SCREEN_RING_SETUP     17   // Settings -> SCREENS -> RING, TITLE or NUMBERS (color page)
 #define SCREEN_FUEL           18
 #define SCREEN_BATTERY_SETUP  19   // Settings -> BATTERY (battery type)
 #define SCREEN_NIGHT_SETUP    20   // Settings -> NIGHT (night brightness)
@@ -279,8 +279,9 @@ int lastGaugeScreen = SCREEN_ALL_IN_ONE;
 #define RING_MAGENTA   6
 #define RING_SYNTHWAVE 7
 #define RING_OFF       8
+#define RING_WHITE     9
 
-const int RING_COLOR_COUNT = 9;   // presets 0..8, OFF last
+const int RING_COLOR_COUNT = 10;   // 0..9 (RING_OFF is not a color to pick, see RING_PRESET_HUES)
 
 // Custom ring color from the RING page slider: stored in the same per-gauge
 // ring value as the presets, as RING_CUSTOM_BASE + hue (0..359).
@@ -302,6 +303,17 @@ int mpgRingColor = RING_CYAN;
 int tpmsRingColor = RING_CYAN;
 int fuelRingColor = RING_CYAN;
 int pedalsRingColor = RING_CYAN;
+
+// Title color per gauge, by GAUGE_ORDER index (Settings -> SCREENS -> TITLE).
+// The Speed page's MPH / KPH uses it too. Same values as the ring colors;
+// Filled by loadSettings(); RING_CYAN is 0.
+// Settings pages always have cyan titles. All-In-One has no title.
+int titleColors[GAUGE_COUNT] = {};
+
+// Number color per gauge (Settings -> SCREENS -> NUMBERS), same values as
+// titleColors, white by default. Only for the gauges in gaugeHasNumberColor():
+// the others color their numbers themselves, by the reading.
+int numberColors[GAUGE_COUNT] = {};
 
 // =====================================================
 // Live OBD Values
@@ -903,6 +915,15 @@ void showPedalsGauge();
 bool updatePedalsInPlace();
 void showBleMenu();
 void showShiftSettings();
+lv_obj_t *createHeadline(const char *text, int y);
+uint32_t getTitleColor();
+uint32_t textColorFromMode(int mode);
+uint32_t getNumberColor();
+bool gaugeHasNumberColor(int screen);
+int getStoredRingColor(int screen);
+void saveNumberColorSettings();
+void saveTitleColorSettings();
+void textColorKey(const char *prefix, int gaugeIndex, char *key, size_t size);
 
 void nextGauge();
 void previousGauge();
@@ -969,7 +990,6 @@ void drawCoolantIcon(uint32_t iconColor);
 void drawIntakeAirIcon(uint32_t iconColor);
 void drawTpmsTire(int x, int y, const char *cornerLabel, float psi, bool hasData, uint32_t color);
 uint32_t getTpmsColor(float psi, bool hasData);
-uint32_t getTpmsStatusLineColor(float psi, bool hasData);
 void saveTpmsUnitSettings();
 void drawThrottleSegments(int permille, bool hasData, uint32_t activeColor);
 void showSplashScreen();
