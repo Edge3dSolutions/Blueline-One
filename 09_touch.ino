@@ -685,6 +685,7 @@ void handleSwipe(int dx, int dy, unsigned long duration)
         currentScreen == SCREEN_MPG ||
         currentScreen == SCREEN_TPMS ||
         currentScreen == SCREEN_FUEL ||
+        currentScreen == SCREEN_PEDALS ||
         currentScreen == SCREEN_SETTINGS)
     {
       if (dx < 0)

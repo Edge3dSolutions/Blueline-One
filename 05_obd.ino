@@ -4,7 +4,7 @@
 // OBD Live Data
 // =====================================================
 
-void onObdNotify(BLERemoteCharacteristic *characteristic, uint8_t *data, size_t length, bool isNotify)
+void onObdNotify(BLERemoteCharacteristic &characteristic, const uint8_t *data, size_t length, BLESubscription kind)
 {
   obdRxLock();
 
@@ -34,13 +34,13 @@ void clearObdRxBuffer()
 bool sendObdCommandRaw(const String &command, bool addCr)
 {
   if (!bleConnected || !obdReady ||
-      obdCharacteristic == nullptr ||
-      obdWriteCharacteristic == nullptr)
+      !obdCharacteristic ||
+      !obdWriteCharacteristic)
   {
     return false;
   }
 
-  if (bleClient == nullptr || !bleClient->isConnected())
+  if (!bleClient || !bleClient.isConnected())
   {
     if (inObdPollTask())
     {
@@ -52,8 +52,8 @@ bool sendObdCommandRaw(const String &command, bool addCr)
     bleConnected = false;
     obdReady = false;
     obdInitDone = false;
-    obdCharacteristic = nullptr;
-    obdWriteCharacteristic = nullptr;
+    obdCharacteristic = BLERemoteCharacteristic();
+    obdWriteCharacteristic = BLERemoteCharacteristic();
     connectedBleProfile = "";
     obdWriteWithResponse = false;
     clearLiveData();
@@ -67,7 +67,7 @@ bool sendObdCommandRaw(const String &command, bool addCr)
     out += "\r";
   }
 
-  obdWriteCharacteristic->writeValue(
+  obdWriteCharacteristic.writeValue(
     (uint8_t *)out.c_str(),
     out.length(),
     obdWriteWithResponse
@@ -224,8 +224,8 @@ String sendObdCommand(const String &command, unsigned long timeoutMs)
 bool initializeObdAdapter()
 {
   if (!bleConnected ||
-      obdCharacteristic == nullptr ||
-      obdWriteCharacteristic == nullptr)
+      !obdCharacteristic ||
+      !obdWriteCharacteristic)
   {
     return false;
   }
@@ -233,10 +233,15 @@ bool initializeObdAdapter()
   obdNotifyReady = false;
   obdInitDone = false;
 
-  if (obdCharacteristic->canNotify())
+  if (obdCharacteristic.canNotify())
   {
     // Safe to register again after profile verification.
-    obdCharacteristic->registerForNotify(onObdNotify);
+    if (!obdCharacteristic.subscribe(BLESubscription::Notify, onObdNotify))
+    {
+      Serial.println("OBD notify failed");
+      return false;
+    }
+
     obdNotifyReady = true;
     Serial.println("OBD notify enabled");
   }
@@ -292,7 +297,6 @@ bool initializeObdAdapter()
 
   obdInitDone = true;
   lastObdPollTime = 0;
-  obdPollStep = OBD_POLL_VOLTAGE;
   resetObdMultiPid();   // try combined requests again on this connection
   resetCanListen();     // and listening to 0x202 (RPM / Speed pages)
 
@@ -1158,7 +1162,7 @@ unsigned long getCurrentGaugeObdTimeout(const String &command)
 
 void pollObdLiveData()
 {
-  if (!bleConnected || !obdReady || !obdInitDone || obdCharacteristic == nullptr)
+  if (!bleConnected || !obdReady || !obdInitDone || !obdCharacteristic)
   {
     return;
   }
@@ -1171,7 +1175,7 @@ void pollObdLiveData()
 
   // RPM / Speed page listening to the car's broadcast: no requests (the adapter is
   // monitoring and can't answer them meanwhile).
-  if (canListenActive)
+  if (canListenActive || pedalListenActive)
   {
     return;
   }
@@ -1185,7 +1189,7 @@ void pollObdLiveData()
     return;   // waiting for loop() to run the disconnect cleanup
   }
 
-  if (bleClient == nullptr || !bleClient->isConnected())
+  if (!bleClient || !bleClient.isConnected())
   {
     Serial.println("BLE disconnected during OBD poll");
     obdLinkLost = true;   // loop() calls disconnectBle() + redrawUI() on core 1

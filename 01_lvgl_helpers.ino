@@ -110,6 +110,8 @@ void clearLayer(lv_obj_t *layer)
     allInOneThrottleValueLabel = nullptr;
     allInOneRpmValueLabel = nullptr;
     allInOneLatencyLabel = nullptr;
+    pedalsPageBuilt = false;
+    pedalsLatencyLabel = nullptr;
   }
 
   uint32_t count = lv_obj_get_child_count(layer);
@@ -194,77 +196,6 @@ lv_obj_t *createLabel(
 
   return label;
 }
-
-lv_obj_t *createButton(
-  lv_obj_t *parent,
-  const char *text,
-  int x,
-  int y,
-  int w,
-  int h,
-  uint32_t borderColor,
-  uint32_t textColor
-)
-{
-  lv_obj_t *btn = lv_obj_create(parent);
-
-  lv_obj_set_size(btn, w, h);
-  lv_obj_align(btn, LV_ALIGN_TOP_LEFT, x, y);
-
-  lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, LV_PART_MAIN);
-  lv_obj_set_style_border_color(btn, lv_color_hex(borderColor), LV_PART_MAIN);
-  lv_obj_set_style_border_width(btn, 2, LV_PART_MAIN);
-  lv_obj_set_style_radius(btn, 10, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(btn, 0, LV_PART_MAIN);
-
-  lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_t *label = lv_label_create(btn);
-  lv_label_set_text(label, text);
-  lv_obj_set_style_text_font(label, &Xolonium_pn4D18pt7b, LV_PART_MAIN);
-  lv_obj_set_style_text_color(label, lv_color_hex(textColor), LV_PART_MAIN);
-
-  lv_obj_center(label);
-
-  return btn;
-}
-
-lv_obj_t *createBigButton(
-  lv_obj_t *parent,
-  const char *text,
-  int x,
-  int y,
-  int w,
-  int h,
-  uint32_t borderColor,
-  uint32_t textColor
-)
-{
-  lv_obj_t *btn = lv_obj_create(parent);
-
-  lv_obj_set_size(btn, w, h);
-  lv_obj_align(btn, LV_ALIGN_TOP_LEFT, x, y);
-
-  lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, LV_PART_MAIN);
-  lv_obj_set_style_border_color(btn, lv_color_hex(borderColor), LV_PART_MAIN);
-  lv_obj_set_style_border_width(btn, 2, LV_PART_MAIN);
-  lv_obj_set_style_radius(btn, 10, LV_PART_MAIN);
-  lv_obj_set_style_pad_all(btn, 0, LV_PART_MAIN);
-
-  lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_t *label = lv_label_create(btn);
-  lv_label_set_text(label, text);
-
-  // Bigger + / - text
-  lv_obj_set_style_text_font(label, &Xolonium_pn4D32pt7b, LV_PART_MAIN);
-  lv_obj_set_style_text_color(label, lv_color_hex(textColor), LV_PART_MAIN);
-
-  lv_obj_center(label);
-
-  return btn;
-}
-
 
 lv_obj_t *createCircleMenuButton(
   lv_obj_t *parent,

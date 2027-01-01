@@ -33,7 +33,7 @@ void drawAllInOneDivider()
 // Speed (top, big), throttle bar under it, and two values at the bottom:
 // throttle % (left) and RPM (right), with the 32 shift dots around.
 // While the page listens to the 0x202 broadcast (CAN listen) everything
-// comes from it, 40 times a second: RPM, speed and the accelerator pedal
+// comes from it, up to 100 times a second: RPM, speed and the accelerator pedal
 // (the bottom left then reads PEDAL %). On the request fallback the throttle
 // plate (0111) is shown instead, as TPS %.
 // The page is built once and then updated in place (updateAllInOneInPlace),
@@ -200,7 +200,7 @@ bool updateAllInOneInPlace()
     return false;   // PEDAL % <-> TPS % title
   }
 
-  char latencyText[16];
+  char latencyText[32];
   uint32_t latencyColor = 0;
   bool showLatency = obdLatencyLabelText(latencyText, sizeof(latencyText), &latencyColor);
 
@@ -282,7 +282,7 @@ bool updateAllInOneInPlace()
   {
     lv_label_set_text(allInOneLatencyLabel, latencyText);
     lv_obj_set_style_text_color(allInOneLatencyLabel, lv_color_hex(latencyColor), LV_PART_MAIN);
-    lv_obj_align(allInOneLatencyLabel, LV_ALIGN_CENTER, 0, 188);
+    lv_obj_align(allInOneLatencyLabel, LV_ALIGN_CENTER, 0, OBD_LATENCY_LABEL_Y);
   }
 
   return true;
@@ -300,14 +300,14 @@ void showAllInOneGauge()
   // kept for in-place updates.
   drawShiftLights(liveRpm, hasLiveRpm, SHIFT_ARC_WIDE, allInOneDots);
 
-  // Big speed number (RPM-screen digits, 74 px tall) with a 32pt MPH/KPH
+  // Big speed number (112 digits, 74 px tall) with a 32pt MPH/KPH
   // right after it, sharing its baseline. A leading "1" (100-199) still
   // clears the upper-left shift dots.
   char speedText[16];
   formatAllInOneSpeed(speedText, sizeof(speedText));
   const char *speedUnit = speedUnitMode == SPEED_UNIT_KPH ? "KPH" : "MPH";
 
-  allInOneSpeedLabel = createLabel(contentLayer, speedText, &Xolonium_digits124,
+  allInOneSpeedLabel = createLabel(contentLayer, speedText, &Xolonium_digits112,
                                    hasLiveSpeed ? 0xFFFFFF : 0x666666,
                                    0, ALL_IN_ONE_SPEED_BASELINE_Y - 37);
   allInOneUnitLabel = createLabel(contentLayer, speedUnit, &Xolonium_pn4D32pt7b,
@@ -519,7 +519,7 @@ bool updateRpmGaugeInPlace()
     return false;
   }
 
-  char latencyText[16];
+  char latencyText[32];
   uint32_t latencyColor = 0;
   bool showLatency = obdLatencyLabelText(latencyText, sizeof(latencyText), &latencyColor);
 
@@ -558,7 +558,7 @@ bool updateRpmGaugeInPlace()
   {
     lv_label_set_text(rpmPageLatencyLabel, latencyText);
     lv_obj_set_style_text_color(rpmPageLatencyLabel, lv_color_hex(latencyColor), LV_PART_MAIN);
-    lv_obj_align(rpmPageLatencyLabel, LV_ALIGN_CENTER, 0, 188);
+    lv_obj_align(rpmPageLatencyLabel, LV_ALIGN_CENTER, 0, OBD_LATENCY_LABEL_Y);
   }
 
   return true;
@@ -1070,23 +1070,6 @@ void showMpgGauge()
 }
 
 
-float getLiveSpeedMph()
-{
-  if (!hasLiveSpeed)
-  {
-    return 0.0;
-  }
-
-  return liveSpeedKph * 0.621371;
-}
-
-float getCurrentMpgEstimate(bool &hasMpg)
-{
-  float mpg = 0.0;
-  hasMpg = calculateAverageMpg(mpg);
-  return mpg;
-}
-
 bool calculateAverageMpg(float &mpgOut)
 {
   if (demoMode)
@@ -1410,18 +1393,20 @@ void showTpmsGauge()
   int mode = getCurrentRingColor();
   uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "TPMS", &Xolonium_pn4D32pt7b, highlight, 0, -136);
+  // Same 60pt title size and position as the other gauge screens. The unit and
+  // the tires sit 26 px lower than before to clear it.
+  createLabel(contentLayer, "TPMS", &Xolonium_pn4D60pt7b, highlight, 0, -120);
 
   const char *unitText =
     tpmsUnitMode == TPMS_UNIT_KPA ? "kPa" :
     tpmsUnitMode == TPMS_UNIT_BAR ? "BAR" :
                                     "PSI";
-  createLabel(contentLayer, unitText, &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, 0);
+  createLabel(contentLayer, unitText, &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, 26);
 
-  drawTpmsTire(-105, -80, "FL", liveTpmsPsi[0], hasLiveTpms[0], getTpmsColor(liveTpmsPsi[0], hasLiveTpms[0]));
-  drawTpmsTire(105, -80, "FR", liveTpmsPsi[1], hasLiveTpms[1], getTpmsColor(liveTpmsPsi[1], hasLiveTpms[1]));
-  drawTpmsTire(-105, 70, "RL", liveTpmsPsi[2], hasLiveTpms[2], getTpmsColor(liveTpmsPsi[2], hasLiveTpms[2]));
-  drawTpmsTire(105, 70, "RR", liveTpmsPsi[3], hasLiveTpms[3], getTpmsColor(liveTpmsPsi[3], hasLiveTpms[3]));
+  drawTpmsTire(-105, -54, "FL", liveTpmsPsi[0], hasLiveTpms[0], getTpmsColor(liveTpmsPsi[0], hasLiveTpms[0]));
+  drawTpmsTire(105, -54, "FR", liveTpmsPsi[1], hasLiveTpms[1], getTpmsColor(liveTpmsPsi[1], hasLiveTpms[1]));
+  drawTpmsTire(-105, 96, "RL", liveTpmsPsi[2], hasLiveTpms[2], getTpmsColor(liveTpmsPsi[2], hasLiveTpms[2]));
+  drawTpmsTire(105, 96, "RR", liveTpmsPsi[3], hasLiveTpms[3], getTpmsColor(liveTpmsPsi[3], hasLiveTpms[3]));
 
 }
 
@@ -1448,9 +1433,9 @@ float fuelGaugeFraction(float liters)
 
 // Fuel screen: a tall tank-style bar that empties downward. The bar covers
 // the fuel above the reserve, so it is empty when the tank reaches
-// FUEL_RESERVE_LITERS, like the E mark on a fuel gauge. From then on the
-// amount left (liters or gallons, Settings -> UNITS -> FUEL LEVEL) appears
-// under the bar in red.
+// FUEL_RESERVE_LITERS, like the E mark on a fuel gauge. The amount
+// left (liters or gallons, Settings -> UNITS -> FUEL SCREEN) is right of the
+// bar, and once the bar is empty it appears under the bar in red instead.
 void showFuelGauge()
 {
   clearLayer(contentLayer);
@@ -1510,7 +1495,7 @@ void showFuelGauge()
   createLabel(contentLayer, "E", &Xolonium_pn4D32pt7b, empty ? 0xFF0000 : 0xAAAAAA, 80, innerBottom);
 
   // Range = all fuel left x the trip average MPG (the same average as the MPG
-  // screen; this screen also adds to it). Miles or km follow the speed unit.
+  // screen; this screen also adds to it). Miles or km follow the FUEL SCREEN unit.
   float averageMpg = 0.0f;
   bool hasRange = false;
 
@@ -1524,7 +1509,7 @@ void showFuelGauge()
     hasRange = hasData && calculateAverageMpg(averageMpg) && averageMpg > 0.1f;
   }
 
-  const bool km = speedUnitMode == SPEED_UNIT_KPH;
+  const bool km = fuelUnitsMode == FUEL_UNITS_KM_L;
   char rangeText[16];
 
   if (hasRange)
@@ -1548,38 +1533,18 @@ void showFuelGauge()
   createLabel(contentLayer, rangeText, &Xolonium_pn4D60pt7b, rangeColor, rangeX, barY + 10);
   createLabel(contentLayer, km ? "KM" : "MI", &Xolonium_pn4D48pt7b, 0xAAAAAA, rangeX, barY + 55);
 
-  // Temporary: the raw ECU value, right of the bar (mirrors RANGE on the
-  // left; the F / E marks sit above and below this height).
-  if (SHOW_FUEL_ECU_RAW)
-  {
-    const int rawX = 140;
-    char rawText[8];
+  // Fuel left, in the FUEL SCREEN unit.
+  const bool gallons = fuelUnitsMode == FUEL_UNITS_MI_GAL;
+  const char *unitText = gallons ? "GAL" : "L";
+  const float shown = gallons ? liters / LITERS_PER_US_GALLON : liters;
+  char amountText[24];
 
-    if (fuelEcuRaw >= 0)
-    {
-      snprintf(rawText, sizeof(rawText), "%d", fuelEcuRaw);
-    }
-    else
-    {
-      snprintf(rawText, sizeof(rawText), "--");
-    }
-    
-    // Temporary ECU value used to match the car fuel gauge to this gauge
-    createLabel(contentLayer, rawText, &Xolonium_pn4D60pt7b,
-                fuelEcuRaw >= 0 ? 0xFFFFFF : 0x666666, rawX, barY + 10);
-  }
-
-  // Amount left under the bar: only once the bar is empty (or dashes with
-  // no data). 60pt: "4.8 GAL" is ~260 px, inside the ring at this height.
   if (empty || !hasData)
   {
-    const bool gallons = fuelLevelUnitMode == FUEL_LEVEL_UNIT_GAL;
-    const char *unitText = gallons ? "GAL" : "L";
-    char amountText[24];
-
+    // Bar empty (or dashes with no data): large under the bar.
+    // 60pt: "4.8 GAL" is ~260 px, inside the ring at this height.
     if (hasData)
     {
-      float shown = gallons ? liters / LITERS_PER_US_GALLON : liters;
       snprintf(amountText, sizeof(amountText), "%.1f %s", shown, unitText);
     }
     else
@@ -1590,6 +1555,177 @@ void showFuelGauge()
     createLabel(contentLayer, amountText, &Xolonium_pn4D60pt7b,
                 hasData ? 0xFF0000 : 0x666666, 0, 135);
   }
+  else
+  {
+    // Otherwise right of the bar, mirroring RANGE on the left (the F / E
+    // marks sit above and below this height). 48pt: "10.8" is ~116 px.
+    const int leftX = 140;
+    snprintf(amountText, sizeof(amountText), "%.1f", shown);
+    createLabel(contentLayer, "LEFT", &Xolonium_pn4D32pt7b, 0xAAAAAA, leftX, barY - 35);
+    createLabel(contentLayer, amountText, &Xolonium_pn4D48pt7b, 0xFFFFFF, leftX, barY + 10);
+    createLabel(contentLayer, unitText, &Xolonium_pn4D48pt7b, 0xAAAAAA, leftX, barY + 55);
+  }
+}
+
+// =====================================================
+// Pedals: clutch, brake and gas bars
+// =====================================================
+//
+// Built once, then updated in place like the RPM page: only the bars and
+// numbers that changed are redrawn.
+
+const int PEDAL_BAR_X[PEDAL_COUNT] = {-104, 0, 104};
+const uint32_t PEDAL_BAR_COLOR[PEDAL_COUNT] = {0x0095FF, 0xFF0000, 0x00FF80};
+const char *const PEDAL_BAR_NAME[PEDAL_COUNT] = {"CLUTCH", "BRAKE", "GAS"};
+const int PEDAL_BAR_W = 74;
+const int PEDAL_BAR_H = 190;
+const int PEDAL_BAR_Y = 12;
+const int PEDAL_BAR_PAD = 8;
+const int PEDAL_FILL_W = PEDAL_BAR_W - PEDAL_BAR_PAD * 2;
+const int PEDAL_FILL_H = PEDAL_BAR_H - PEDAL_BAR_PAD * 2;
+const int PEDAL_VALUE_Y = -104;
+const int PEDAL_NAME_Y = 124;
+
+int getPedalFillHeight(int pedal)
+{
+  if (!pedalPageValid[pedal]) return 0;
+  return (PEDAL_FILL_H * constrain((int)pedalPagePermille[pedal], 0, 1000) + 500) / 1000;
+}
+
+void setPedalFillHeight(int pedal, int height)
+{
+  lv_obj_t *fill = pedalFills[pedal];
+  pedalFillHeight[pedal] = height;
+
+  if (height <= 0)
+  {
+    lv_obj_add_flag(fill, LV_OBJ_FLAG_HIDDEN);
+    return;
+  }
+
+  lv_obj_clear_flag(fill, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_size(fill, PEDAL_FILL_W, height);
+  lv_obj_align(fill, LV_ALIGN_CENTER, PEDAL_BAR_X[pedal],
+               PEDAL_BAR_Y + PEDAL_FILL_H / 2 - height / 2);
+}
+
+void formatPedalValue(int pedal, char *text, size_t size, uint32_t *color)
+{
+  if (!pedalPageValid[pedal])
+  {
+    snprintf(text, size, "---");
+    *color = 0x666666;
+    return;
+  }
+
+  *color = 0xFFFFFF;
+
+  // The car only reports the clutch as pressed or not.
+  if (pedal == PEDAL_CLUTCH)
+  {
+    snprintf(text, size, "%s", pedalPagePermille[pedal] >= 500 ? "IN" : "OUT");
+  }
+  else
+  {
+    snprintf(text, size, "%d", (pedalPagePermille[pedal] + 5) / 10);
+  }
+}
+
+// Returns false when the page has to be built again (not built, or the
+// latency label appeared / disappeared).
+bool updatePedalsInPlace()
+{
+  if (!pedalsPageBuilt || currentScreen != SCREEN_PEDALS)
+  {
+    return false;
+  }
+
+  char latencyText[32];
+  uint32_t latencyColor = 0;
+  bool showLatency = obdLatencyLabelText(latencyText, sizeof(latencyText), &latencyColor);
+
+  if (showLatency != (pedalsLatencyLabel != nullptr))
+  {
+    return false;
+  }
+
+  for (int i = 0; i < PEDAL_COUNT; i++)
+  {
+    int height = getPedalFillHeight(i);
+
+    if (height != pedalFillHeight[i])
+    {
+      setPedalFillHeight(i, height);
+    }
+
+    char text[16];
+    uint32_t color;
+    formatPedalValue(i, text, sizeof(text), &color);
+
+    if (strcmp(lv_label_get_text(pedalValueLabels[i]), text) != 0)
+    {
+      lv_label_set_text(pedalValueLabels[i], text);
+      lv_obj_set_style_text_color(pedalValueLabels[i], lv_color_hex(color), LV_PART_MAIN);
+      lv_obj_align(pedalValueLabels[i], LV_ALIGN_CENTER, PEDAL_BAR_X[i], PEDAL_VALUE_Y);
+    }
+  }
+
+  if (pedalsLatencyLabel != nullptr &&
+      strcmp(lv_label_get_text(pedalsLatencyLabel), latencyText) != 0)
+  {
+    lv_label_set_text(pedalsLatencyLabel, latencyText);
+    lv_obj_set_style_text_color(pedalsLatencyLabel, lv_color_hex(latencyColor), LV_PART_MAIN);
+    lv_obj_align(pedalsLatencyLabel, LV_ALIGN_CENTER, 0, PEDALS_LATENCY_LABEL_Y);
+  }
+
+  return true;
+}
+
+void showPedalsGauge()
+{
+  clearLayer(contentLayer);
+
+  uint32_t highlight = getRingHighlightColor(getCurrentRingColor());
+  createLabel(contentLayer, "PEDALS", &Xolonium_pn4D48pt7b, highlight, 0, -153);
+
+  for (int i = 0; i < PEDAL_COUNT; i++)
+  {
+    const int x = PEDAL_BAR_X[i];
+
+    createSolidRect(contentLayer, PEDAL_FILL_W, PEDAL_FILL_H, x, PEDAL_BAR_Y,
+                    0x252525, LV_OPA_COVER, 4);
+
+    pedalFills[i] = createSolidRect(contentLayer, PEDAL_FILL_W, 1, x, PEDAL_BAR_Y,
+                                    PEDAL_BAR_COLOR[i], LV_OPA_COVER, 4);
+    setPedalFillHeight(i, getPedalFillHeight(i));
+
+    // Quarter marks over the fill.
+    for (int q = 1; q <= 3; q++)
+    {
+      createSolidRect(contentLayer, PEDAL_FILL_W, 2, x,
+                      PEDAL_BAR_Y + PEDAL_FILL_H / 2 - PEDAL_FILL_H * q / 4,
+                      0x000000, LV_OPA_COVER, 0);
+    }
+
+    lv_obj_t *outline = lv_obj_create(contentLayer);
+    lv_obj_set_size(outline, PEDAL_BAR_W, PEDAL_BAR_H);
+    lv_obj_align(outline, LV_ALIGN_CENTER, x, PEDAL_BAR_Y);
+    lv_obj_set_style_bg_opa(outline, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_color(outline, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_set_style_border_width(outline, 4, LV_PART_MAIN);
+    lv_obj_set_style_radius(outline, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(outline, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(outline, LV_OBJ_FLAG_SCROLLABLE);
+
+    char text[16];
+    uint32_t color;
+    formatPedalValue(i, text, sizeof(text), &color);
+    pedalValueLabels[i] = createLabel(contentLayer, text, &Xolonium_pn4D32pt7b, color,
+                                      x, PEDAL_VALUE_Y);
+    createLabel(contentLayer, PEDAL_BAR_NAME[i], &Xolonium_pn4D18pt7b, 0xAAAAAA, x, PEDAL_NAME_Y);
+  }
+
+  pedalsPageBuilt = true;   // drawCurrentScreen() adds pedalsLatencyLabel next
 }
 
 // =====================================================
@@ -1622,6 +1758,12 @@ void applyDemoValues()
   // amount left (the widest layout).
   liveFuelLiters = 45.0;
   hasLiveFuel = true;
+
+  // Braking with the clutch in, a little gas.
+  pedalPagePermille[PEDAL_CLUTCH] = 1000;
+  pedalPagePermille[PEDAL_BRAKE] = 880;
+  pedalPagePermille[PEDAL_GAS] = 380;
+  for (int i = 0; i < PEDAL_COUNT; i++) pedalPageValid[i] = true;
 }
 
 void setDemoMode(bool on)
@@ -1667,6 +1809,7 @@ void clearLiveData()
   hasLiveThrottle = false;
   livePedalPermille = 0;
   hasLivePedal = false;
+  clearPedalPageValues();
 
   liveIntakeAirTempC = 0;
   hasLiveIntakeAirTemp = false;

@@ -4,7 +4,16 @@
 
 BlueLine One is a DIY automotive gauge developed by Edge 3D Solutions. It combines a 1.75-inch round AMOLED touchscreen with a compatible Bluetooth Low Energy (BLE) OBD-II adapter to display live vehicle data in a customizable interface.
 
-> **Version: `2027.01.02`** — High-speed CAN monitoring, smoother animations, modular firmware and adjustable Day/Night brightness. Developed primarily for the Mazda MX-5 ND. Compatibility with other vehicles and adapters varies.
+> **Version: `2027.01.03`** — Pedals screen, fuel left in gallons or liters, a faster Bluetooth link and support for ESP32 board package 4.0.0. Developed primarily for the Mazda MX-5 ND. Compatibility with other vehicles and adapters varies.
+
+## What's New in 2027.01.03
+
+- New Pedals screen with clutch, brake and accelerator bars (Mazda-specific, experimental).
+- The Fuel screen shows the fuel left as well as the range, in MI / GAL, MI / L or KM / L (**Settings → UNITS → FUEL SCREEN**). The temporary raw ECU value is gone.
+- While listening to the car's CAN broadcast, the firmware asks the adapter for a faster Bluetooth link (7.5–15 ms instead of 30–50 ms). Adapters that refuse stay at the normal speed.
+- Fixed a screen freeze when text contained a character missing from some fonts.
+- Larger TPMS title, matching the other gauge screens, and a slightly smaller AIO speed number.
+- Requires ESP32 board package 4.0.0 or newer.
 
 ## What's New in 2027.01.02
 
@@ -40,6 +49,7 @@ BlueLine One is a DIY automotive gauge developed by Edge 3D Solutions. It combin
 | Airflow | Mass airflow (g/s) or estimated volumetric airflow (L/s) |
 | MPG | Instant and estimated average fuel economy (MPG or L/100 km) |
 | Fuel | Remaining fuel in gallons or liters and estimated driving range |
+| Pedals | Clutch (pressed or not), brake pressure and accelerator bars; Mazda-specific, experimental |
 
 The table follows the default swipe order. Settings follows the last enabled gauge, then the rotation returns to the first enabled gauge. Individual gauges can be hidden; Settings cannot be hidden.
 
@@ -71,7 +81,7 @@ The firmware falls back to conventional OBD-II requests when compatible broadcas
 | Timing | Description |
 |---|---|
 | 16 ms | Configured LVGL refresh period (~62.5 Hz timer; approximately 60 FPS target) |
-| ~25 ms | Typical `0x202` frame interval described in the source (~40 frames/s on the ND) |
+| ~10 ms | `0x202` frame interval measured on one ND2 (~100 frames/s) |
 | 100 ms | Minimum interval for ordinary full-page live-data redraws; in-place updates are exempt |
 
 Fast updates of around 15 ms have been reported by the contributor. Actual CAN reception rate, rendering frame rate and end-to-end latency are separate measurements and depend on the vehicle, adapter, BLE link and rendering workload. A sustained 60 FPS display rate is not yet independently benchmarked.
@@ -100,11 +110,11 @@ BLE connection detection attempts the FFE0, FFF0, 18F0 and Nordic UART GATT prof
 ## Required Software
 
 - Arduino IDE
-- ESP32 board package by Espressif Systems (tested with **3.3.10**)
+- ESP32 board package by Espressif Systems **4.0.0 or newer** (3.x no longer compiles this code)
 - LVGL **9.x**
-- GFX Library for Arduino (Arduino_GFX)
-- SensorLib
-- XPowersLib
+- GFX Library for Arduino (Arduino_GFX), build-checked with 1.7.0
+- SensorLib, build-checked with 0.5.2
+- XPowersLib, build-checked with 0.3.3
 
 Install the board package through Boards Manager and the libraries through Library Manager. BLE, Wire, Preferences and FreeRTOS are supplied by the ESP32 board package; do not install a separate legacy ESP32 BLE library as a substitute.
 
@@ -265,12 +275,12 @@ Open **Settings → UNITS**, select a measurement category and tap **CHANGE**.
 
 | Category | Options |
 |---|---|
-| Speed and estimated range | MPH / km/h; miles / km |
+| Speed | MPH / km/h |
 | Temperature | °F / °C |
 | Fuel economy | MPG / L/100 km |
 | Tire pressure | PSI / kPa / bar |
 | Airflow | g/s / L/s |
-| Fuel level | US gallons / liters |
+| Fuel screen (range and fuel left) | MI / GAL (US gallons); MI / L; KM / L |
 
 ### Latency Display
 
@@ -278,6 +288,7 @@ Enable **Settings → LATENCY** to show a timing indicator on the gauges while c
 
 - In normal OBD request mode, the displayed time is the average request round-trip duration.
 - In CAN broadcast mode, the displayed time is the average interval between received `0x202` frames.
+- On the Pedals screen, the label shows the listening method and readings per second (see below).
 
 These are different measurements. Neither represents the actual screen FPS or total sensor-to-display delay.
 
@@ -294,6 +305,27 @@ The current decoder expects an eight-byte payload. Byte indexes are zero-based; 
 | Accelerator pedal position | 4–5 | Raw / 64 gives tenths of a percent |
 
 The adapter filters for `0x202` and enters monitor mode using `ATCRA202` and `ATMA`. The firmware restores normal request operation when leaving the broadcast gauges. Unsupported or missing frames trigger the request fallback. These mappings are Mazda-specific, not standardized OBD-II PIDs.
+
+### Mazda CAN Broadcasts: Pedals screen
+
+Byte indexes are zero-based. The brake and clutch rows come from one owner's 2020/2021 ND2 tests and are not yet confirmed on other cars.
+
+| Data | CAN ID | Conversion |
+|---|---|---|
+| Accelerator | `0x202` | Bytes 4–5, raw / 64 gives tenths of a percent |
+| Brake pressure | `0x078` | 12 bits: low half of byte 3, then byte 4; 156 = 0 %, 412 = 100 % |
+| Clutch | `0x050` | Byte 3: 2 = pressed, 1 = released |
+
+While this screen is shown, the firmware tries these ways to listen, best first:
+
+| Letter | Way | Commands |
+|---|---|---|
+| L | All three IDs, exact list (STN adapters) | `STFAP`, `STM` |
+| M | All three IDs through a mask | `ATCM585`, `ATCF000` |
+| P | Brake and clutch together, then accelerator | `ATCM7D7`, `ATCF050`, `ATCRA202` |
+| T | One ID at a time, the slowest | `ATCRA` |
+
+With **LATENCY** on, the screen shows the way in use with readings per second for clutch / brake / gas, and below it why better ways were given up: `R` refused by the adapter, `O` too much traffic, `X` a pedal did not arrive, `N` nothing arrived. `LR MR` means the adapter refused both L and M. Like the other broadcast screens, this one asks for a faster Bluetooth link, which stays on until the link drops.
 
 ### Standard OBD-II Commands
 
@@ -321,7 +353,7 @@ The firmware uses CAN request header `0x720` for the following manufacturer-spec
 | Rear-right tire pressure | `222A08` |
 | Fuel level | `2261B1` |
 
-The Fuel screen tries Mazda-specific fuel data first and falls back to standard PID `012F` after repeated failures. The firmware assumes a 45 L tank and includes a configurable fuel-bar calibration table, a 5.6 L reserve reference and a temporary raw ECU-value display for calibration. Some calibration points are estimates and require further vehicle testing.
+The Fuel screen tries Mazda-specific fuel data first and falls back to standard PID `012F` after repeated failures. The firmware assumes a 45 L tank and includes a configurable fuel-bar calibration table and a 5.6 L reserve reference. The amount left is shown in US gallons or liters (**Settings → UNITS → FUEL SCREEN**); raw readings are logged to the Serial Monitor for calibration. Some calibration points are estimates and require further vehicle testing.
 
 Instant and average fuel economy are estimated from speed and MAF. Estimated range uses remaining fuel and the saved average fuel economy. These calculations are not factory-calibrated measurements.
 
@@ -357,7 +389,9 @@ Use read-only diagnostic requests when testing. Normal polling/broadcast listeni
 
 | Issue | Suggested action |
 |---|---|
-| `BLEDevice.h: No such file or directory` | Select a compatible ESP32-S3 board and verify the Espressif board package is installed. Avoid duplicate legacy BLE libraries. |
+| `BLEDevice.h: No such file or directory` | An older copy of this firmware is being built with board package 4.0.0 or newer, which removed that header. Use the current source. |
+| `BLE.h: No such file or directory` | Update the ESP32 board package to 4.0.0 or newer and select a compatible ESP32-S3 board. |
+| `multiple definition of splash_image` | Delete `splash_image.c` from the main sketch folder. The copy in `src/Images/` is the one to keep. |
 | `QSPI_D0` errors in SensorLib / `SensorBHI260AP.hpp` | Check board selection. The Waveshare 1.91-inch profile produced a macro-name collision with SensorLib during development. Use the tested 1.8-inch profile or the generic ESP32S3 Dev Module. |
 | `dram0_0_seg` overflow / DRAM does not fit | Confirm the board is ESP32-S3, not the original ESP32 Dev Module, and PSRAM is configured appropriately before changing buffer sizes. |
 | Sketch too big / text section exceeds available space | Select Huge APP (3MB No OTA/1MB SPIFFS). |
@@ -395,12 +429,13 @@ If duplicate libraries are installed, move unused copies entirely outside the Ar
 
 | Version | Summary |
 |---|---|
-| **2027.01.02** | Modular firmware, high-speed `0x202` reception, redesigned AIO, smoother animations and adjustable manual Day/Night brightness |
+| **2027.01.03** | Pedals screen, fuel left and FUEL SCREEN units, faster Bluetooth link, font freeze fix, ESP32 board package 4.0.0 |
+| 2027.01.02 | Modular firmware, high-speed `0x202` reception, redesigned AIO, smoother animations and adjustable manual Day/Night brightness |
 | 2027.01.01 / v156.1 development baseline | Tail-light-based automatic brightness using `0x09A`, with Medium, Bright and Auto modes |
 | v155 development baseline | Community-contributed dual-core firmware, updated settings, fuel gauge and CAN sniffer |
 | v154 and earlier | Original single-file firmware development and experimental features |
 
-The earlier automatic-brightness implementation is part of the project's development history and is not enabled in `2027.01.02`.
+The earlier automatic-brightness implementation is part of the project's development history and is not enabled in the current firmware.
 
 ## Contributing
 

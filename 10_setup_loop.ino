@@ -206,7 +206,7 @@ void setup()
   delay(2000);
 
   Serial.println();
-  Serial.println("BlueLine One v68 Clear Boot Before Gauge");
+  Serial.println("BlueLine One " FIRMWARE_VERSION);
 
   // Created before any BLE activity: the notify callback and the connect
   // code use these from the start.
@@ -325,6 +325,12 @@ void loop()
   // OBD polling runs in obdPollTask on core 0. Act on what it reported.
   if (obdLinkLost)
   {
+    if (fastBleRequestMs != 0 && millis() - fastBleRequestMs < FAST_BLE_DROP_MS)
+    {
+      fastBleBlocked = true;
+      Serial.println("Fast BLE: link lost right after asking; staying at normal speed");
+    }
+
     disconnectBle();
     obdLinkLost = false;
     redrawUI();
