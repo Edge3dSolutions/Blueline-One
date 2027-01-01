@@ -232,7 +232,7 @@ bool updateAllInOneInPlace()
   {
     lv_label_set_text(allInOneSpeedLabel, speedText);
     lv_obj_set_style_text_color(allInOneSpeedLabel,
-                                lv_color_hex(hasLiveSpeed ? 0xFFFFFF : 0x666666), LV_PART_MAIN);
+                                lv_color_hex(hasLiveSpeed ? getNumberColor() : 0x666666), LV_PART_MAIN);
     alignAllInOneSpeed(allInOneSpeedLabel, allInOneUnitLabel);
   }
 
@@ -308,7 +308,7 @@ void showAllInOneGauge()
   const char *speedUnit = speedUnitMode == SPEED_UNIT_KPH ? "KPH" : "MPH";
 
   allInOneSpeedLabel = createLabel(contentLayer, speedText, &Xolonium_digits112,
-                                   hasLiveSpeed ? 0xFFFFFF : 0x666666,
+                                   hasLiveSpeed ? getNumberColor() : 0x666666,
                                    0, ALL_IN_ONE_SPEED_BASELINE_Y - 37);
   allInOneUnitLabel = createLabel(contentLayer, speedUnit, &Xolonium_pn4D32pt7b,
                                   highlight, 0, ALL_IN_ONE_SPEED_BASELINE_Y - 7);
@@ -400,10 +400,7 @@ void showBatteryGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t highlight = getRingHighlightColor(mode);
-
-  createLabel(contentLayer, "BATTERY", &Xolonium_pn4D60pt7b, highlight, 0, -120);
+  createHeadline("BATTERY", HEADLINE_Y);
 
   char voltageText[16];
 
@@ -499,7 +496,7 @@ void formatRpmPageValue(char *text, size_t size, uint32_t *color)
   if (hasLiveRpm)
   {
     snprintf(text, size, "%d", displayedRpm(liveRpm));   // rounded to 10
-    *color = 0xFFFFFF;
+    *color = getNumberColor();
   }
   else
   {
@@ -571,12 +568,7 @@ void showRpmGauge()
   // Every dot gets a glow and a core, kept for updateRpmGaugeInPlace().
   drawShiftLights(liveRpm, hasLiveRpm, SHIFT_ARC_WIDE, rpmPageDots);
 
-  // Title uses the ring highlight color, like the other gauge screens.
-  // Full-screen (ring off): the shift dots sit at the edge, so the title moves
-  // up into the freed space, away from the number.
-  uint32_t highlight = getRingHighlightColor(getCurrentRingColor());
-  createLabel(contentLayer, "RPM", &Xolonium_pn4D60pt7b, highlight, 0,
-              useFullScreenLayout() ? -120 : -120);
+  createHeadline("RPM", HEADLINE_Y);
 
   char rpmText[16];
   uint32_t rpmColor;
@@ -608,12 +600,7 @@ void showSpeedGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t main = getRingMainColor(mode);
-  uint32_t highlight = getRingHighlightColor(mode);
-
-  // Same 60pt title size as the RPM screen.
-  createLabel(contentLayer, "SPEED", &Xolonium_pn4D60pt7b, highlight, 0, -120);
+  createHeadline("SPEED", HEADLINE_Y);
 
   int shownSpeed = 0;
 
@@ -637,22 +624,19 @@ void showSpeedGauge()
   // Digits-only 140 px font (digits and '-' only): digits 99 px wide, 92 px
   // tall, so "188" is ~297 px wide. Ink spans about y -76..16, clear of the
   // title above and MPH/KPH below; same layout with and without the ring.
-  createLabel(contentLayer, speedText, &Xolonium_digits140, hasLiveSpeed ? main : 0x555555, 0, -10);
+  createLabel(contentLayer, speedText, &Xolonium_digits140, hasLiveSpeed ? getNumberColor() : 0x555555, 0, -10);
 
   const char *unit = speedUnitMode == SPEED_UNIT_MPH ? "MPH" : "KPH";
 
-  // 72pt like the title; 120 px below the number.
-  createLabel(contentLayer, unit, &Xolonium_pn4D72pt7b, 0x00FF80, 0, 110);
+  // 72pt; 120 px below the number.
+  createLabel(contentLayer, unit, &Xolonium_pn4D72pt7b, getTitleColor(), 0, 110);
 }
 
 void showCoolantGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t highlight = getRingHighlightColor(mode);
-
-  createLabel(contentLayer, "COOLANT", &Xolonium_pn4D60pt7b, highlight, 0, -120);
+  createHeadline("COOLANT", HEADLINE_Y);
 
   int coolantF = 0;
   int shownTemp = 0;
@@ -715,13 +699,13 @@ void showCoolantGauge()
   drawCoolantIcon(tempColor);
 }
 
-// Throttle position is not a warning value, so it has one fixed color
-// (white); the bar length shows how far the pedal is pressed. Grey = no data.
+// Throttle position is not a warning value, so it has one color
+// (SCREENS -> NUMBERS); the bar length shows how far the pedal is pressed. Grey = no data.
 // Used by the Throttle and All-In-One screens.
 uint32_t getThrottleColor(int percent, bool hasData)
 {
   (void)percent;
-  return hasData ? 0xFFFFFF : 0x666666;
+  return hasData ? getNumberColor() : 0x666666;
 }
 
 // Throttle page bar: 10 segments of 10 %, the front one fading in like the
@@ -749,16 +733,13 @@ void showThrottleGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t highlight = getRingHighlightColor(mode);
-
   // Always the throttle plate (0111), not the pedal: this page is where to
   // check that the throttle body follows the pedal.
   int percent = liveThrottlePercent;
   int permille = percent * 10;
   bool hasData = hasLiveThrottle;
 
-  createLabel(contentLayer, "TPS", &Xolonium_pn4D60pt7b, highlight, 0, -120);
+  createHeadline("TPS", HEADLINE_Y);
 
   char throttleText[16];
 
@@ -774,7 +755,7 @@ void showThrottleGauge()
   uint32_t throttleColor = getThrottleColor(percent, hasData);
 
   createLabel(contentLayer, throttleText, &Xolonium_digits112, throttleColor, 0, -10);
-  drawThrottleSegments(permille, hasData, throttleColor);
+  drawThrottleSegments(permille, hasData, 0xFFFFFF);   // the bar stays white
 }
 
 uint32_t getIntakeAirColor(int intakeAirF, bool hasData)
@@ -806,10 +787,7 @@ void showIntakeAirGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t highlight = getRingHighlightColor(mode);
-
-  createLabel(contentLayer, "INTAKE AIR", &Xolonium_pn4D48pt7b, highlight, 0, -120);
+  createHeadline("INTAKE AIR", HEADLINE_Y);
 
   int intakeAirF = 0;
   int shownTemp = 0;
@@ -855,43 +833,15 @@ void showIntakeAirGauge()
   drawIntakeAirIcon(tempColor);
 }
 
-uint32_t getAirflowColor(float mafGps, bool hasData)
-{
-  if (!hasData)
-  {
-    return 0x666666;
-  }
-
-  if (mafGps < 5.0)
-  {
-    return 0x00FFFF;
-  }
-
-  if (mafGps < 40.0)
-  {
-    return 0x00FF80;
-  }
-
-  if (mafGps < 100.0)
-  {
-    return 0xFFFF00;
-  }
-
-  return 0xFF0000;
-}
-
 void showAirflowGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t highlight = getRingHighlightColor(mode);
-
-  createLabel(contentLayer, "AIRFLOW", &Xolonium_pn4D60pt7b, highlight, 0, -120);
+  createHeadline("AIRFLOW", HEADLINE_Y);
 
   // Keep the OBD-II MAF value internally in grams per second.
   // L/s is an estimated display conversion using standard air density.
-  uint32_t airflowColor = getAirflowColor(liveMafGps, hasLiveMaf);
+  uint32_t airflowColor = hasLiveMaf ? getNumberColor() : 0x666666;
 
   float airflowDisplay = liveMafGps;
   const char *airflowUnitText = "g/s";
@@ -986,11 +936,8 @@ void showMpgGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t highlight = getRingHighlightColor(mode);
-
   const char *unitTitle = mpgUnitMode == MPG_UNIT_L_PER_100KM ? "L/100km" : "MPG";
-  createLabel(contentLayer, unitTitle, &Xolonium_pn4D60pt7b, highlight, 0, -120);
+  createHeadline(unitTitle, HEADLINE_Y);
 
   // Keep all fuel-economy calculations internally in MPG.
   // L/100 km is display-only: L/100 km = 235.214583 / MPG.
@@ -1022,8 +969,9 @@ void showMpgGauge()
   }
   lastInstantSmoothMs = nowMs;
 
-  // Instant value stays white (grey with no data); only the average is colored.
-  uint32_t instantColor = hasInstantMpg ? 0xFFFFFF : 0x666666;
+  // Instant value has the NUMBERS color (grey with no data); the average is
+  // colored by its value.
+  uint32_t instantColor = hasInstantMpg ? getNumberColor() : 0x666666;
 
   float instantDisplay = instantMpg;
   if (mpgUnitMode == MPG_UNIT_L_PER_100KM && hasInstantMpg && instantMpg > 0.01f)
@@ -1233,37 +1181,7 @@ uint32_t getTpmsColor(float psi, bool hasData)
     return 0x666666;
   }
 
-  if (psi < 26.0)
-  {
-    return 0xFF0000;
-  }
-
-  if (psi < 29.0)
-  {
-    return 0x0095FF;
-  }
-
-  if (psi <= 36.0)
-  {
-    return 0xFFFFFF;
-  }
-
-  if (psi <= 40.0)
-  {
-    return 0xFFFF00;
-  }
-
-  return 0xFF0000;
-}
-
-uint32_t getTpmsStatusLineColor(float psi, bool hasData)
-{
-  if (!hasData)
-  {
-    return 0x666666;
-  }
-
-  // Status line colors:
+  // Pressure number and the line under it:
   // Red = unsafe low/high
   // Yellow = caution
   // Green = normal
@@ -1334,7 +1252,7 @@ void drawTpmsTire(int x, int y, const char *cornerLabel, float psi, bool hasData
              tpmsUnitMode == TPMS_UNIT_BAR ? "8.88" : "88.8");
   }
 
-  createLabel(contentLayer, valueText, &Xolonium_pn4D48pt7b, color, x, y - 16);
+  createLabel(contentLayer, valueText, &Xolonium_pn4D48pt7b, color, x, y);
 
   // Horizontal accent line directly under the pressure number / --.- value.
   createSolidRect(
@@ -1343,7 +1261,7 @@ void drawTpmsTire(int x, int y, const char *cornerLabel, float psi, bool hasData
     4,
     x,
     y + 22,
-    getTpmsStatusLineColor(psi, hasData),
+    color,
     LV_OPA_90,
     2
   );
@@ -1390,12 +1308,7 @@ void showTpmsGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t highlight = getRingHighlightColor(mode);
-
-  // Same 60pt title size and position as the other gauge screens. The unit and
-  // the tires sit 26 px lower than before to clear it.
-  createLabel(contentLayer, "TPMS", &Xolonium_pn4D60pt7b, highlight, 0, -120);
+  createHeadline("TPMS", HEADLINE_Y);
 
   const char *unitText =
     tpmsUnitMode == TPMS_UNIT_KPA ? "kPa" :
@@ -1440,10 +1353,7 @@ void showFuelGauge()
 {
   clearLayer(contentLayer);
 
-  int mode = getCurrentRingColor();
-  uint32_t highlight = getRingHighlightColor(mode);
-
-  createLabel(contentLayer, "FUEL", &Xolonium_pn4D48pt7b, highlight, 0, -165);
+  createHeadline("FUEL", HEADLINE_Y);
 
   const bool hasData = hasLiveFuel;
   const float liters = liveFuelLiters;
@@ -1455,10 +1365,11 @@ void showFuelGauge()
   uint32_t fillColor = fraction <= 0.25f ? 0xFFAA00 : 0x00FF80;
   uint32_t outlineColor = !hasData ? 0x666666 : (empty ? 0xFF0000 : 0xFFFFFF);
 
-  // Bar: 110 x 220 outline centered at y -25 (spans -135..85).
+  // Bar: 110 x 198 outline centered at y 3 (spans -96..102), between the
+  // headline (ends at -110) and the empty-tank amount (starts at 113).
   const int barW = 110;
-  const int barH = 220;
-  const int barY = -25;
+  const int barH = 198;
+  const int barY = 3;
   const int border = 5;
   const int innerPad = 9;
   const int innerW = barW - innerPad * 2;
@@ -1553,13 +1464,13 @@ void showFuelGauge()
     }
 
     createLabel(contentLayer, amountText, &Xolonium_pn4D60pt7b,
-                hasData ? 0xFF0000 : 0x666666, 0, 135);
+                hasData ? 0xFF0000 : 0x666666, 0, 139);
   }
   else
   {
     // Otherwise right of the bar, mirroring RANGE on the left (the F / E
     // marks sit above and below this height). 48pt: "10.8" is ~116 px.
-    const int leftX = 140;
+    const int leftX = 138;
     snprintf(amountText, sizeof(amountText), "%.1f", shown);
     createLabel(contentLayer, "LEFT", &Xolonium_pn4D32pt7b, 0xAAAAAA, leftX, barY - 35);
     createLabel(contentLayer, amountText, &Xolonium_pn4D48pt7b, 0xFFFFFF, leftX, barY + 10);
@@ -1578,13 +1489,13 @@ const int PEDAL_BAR_X[PEDAL_COUNT] = {-104, 0, 104};
 const uint32_t PEDAL_BAR_COLOR[PEDAL_COUNT] = {0x0095FF, 0xFF0000, 0x00FF80};
 const char *const PEDAL_BAR_NAME[PEDAL_COUNT] = {"CLUTCH", "BRAKE", "GAS"};
 const int PEDAL_BAR_W = 74;
-const int PEDAL_BAR_H = 190;
-const int PEDAL_BAR_Y = 12;
+const int PEDAL_BAR_H = 180;
+const int PEDAL_BAR_Y = 22;
 const int PEDAL_BAR_PAD = 8;
 const int PEDAL_FILL_W = PEDAL_BAR_W - PEDAL_BAR_PAD * 2;
 const int PEDAL_FILL_H = PEDAL_BAR_H - PEDAL_BAR_PAD * 2;
-const int PEDAL_VALUE_Y = -104;
-const int PEDAL_NAME_Y = 124;
+const int PEDAL_VALUE_Y = -82;
+const int PEDAL_NAME_Y = 129;
 
 int getPedalFillHeight(int pedal)
 {
@@ -1618,7 +1529,7 @@ void formatPedalValue(int pedal, char *text, size_t size, uint32_t *color)
     return;
   }
 
-  *color = 0xFFFFFF;
+  *color = getNumberColor();
 
   // The car only reports the clutch as pressed or not.
   if (pedal == PEDAL_CLUTCH)
@@ -1685,8 +1596,7 @@ void showPedalsGauge()
 {
   clearLayer(contentLayer);
 
-  uint32_t highlight = getRingHighlightColor(getCurrentRingColor());
-  createLabel(contentLayer, "PEDALS", &Xolonium_pn4D48pt7b, highlight, 0, -153);
+  createHeadline("PEDALS", HEADLINE_Y);
 
   for (int i = 0; i < PEDAL_COUNT; i++)
   {

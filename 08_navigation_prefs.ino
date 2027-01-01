@@ -413,6 +413,14 @@ void loadSettings()
   tpmsRingColor = prefs.getInt("tpmsRing", RING_CYAN);
   fuelRingColor = prefs.getInt("fuelRing", RING_CYAN);
   pedalsRingColor = prefs.getInt("pedalsRing", RING_CYAN);
+  for (int i = 0; i < GAUGE_COUNT; i++)
+  {
+    char key[16];
+    textColorKey("titleCol", i, key, sizeof(key));
+    titleColors[i] = wrapRingColor(prefs.getInt(key, RING_CYAN));
+    textColorKey("numCol", i, key, sizeof(key));
+    numberColors[i] = wrapRingColor(prefs.getInt(key, RING_WHITE));
+  }
   speedUnitMode = prefs.getInt("speedUnit", SPEED_UNIT_MPH);
   mpgUnitMode = prefs.getInt("mpgUnit", MPG_UNIT_MPG);
   airflowUnitMode = prefs.getInt("airflowUnit", AIRFLOW_UNIT_GPS);
@@ -432,6 +440,7 @@ void loadSettings()
   hiddenScreensMask = prefs.getULong("hiddenScreens", 0);
   ringOffMask = prefs.getULong("ringOff", 0);
   showObdLatency = prefs.getBool("showLatency", false);
+  const bool newGaugeRingsMatched = prefs.getBool("ringsMatched", false);
 
   prefs.end();
 
@@ -478,6 +487,29 @@ void loadSettings()
   {
     saveRingSettings();
     saveScreenSettings();
+  }
+
+  // Once: Fuel and Pedals were added after the other gauges and started out
+  // cyan. If they still have that default, give them Intake Air's ring. Later
+  // choices on the RING page are kept.
+  if (!newGaugeRingsMatched)
+  {
+    const int newGauges[] = {SCREEN_FUEL, SCREEN_PEDALS};
+    const bool intakeRingOff = getRingColorForScreen(SCREEN_INTAKE_AIR) == RING_OFF;
+
+    for (int screen : newGauges)
+    {
+      if (getRingColorForScreen(screen) != RING_CYAN) continue;
+
+      applyRingColorForScreen(screen, intakeAirRingColor);
+      if (intakeRingOff) ringOffMask |= (1UL << gaugeOrderIndex(screen));
+    }
+
+    saveRingSettings();
+    saveScreenSettings();
+    prefs.begin("blueline", false);
+    prefs.putBool("ringsMatched", true);
+    prefs.end();
   }
 
   // First start with this setting: carry the old units over and save, so a
@@ -569,6 +601,36 @@ void saveRingSettings()
   prefs.putInt("fuelRing", fuelRingColor);
   prefs.putInt("pedalsRing", pedalsRingColor);
 
+  prefs.end();
+}
+
+// Saved by screen number, so reordering GAUGE_ORDER keeps the colors.
+void textColorKey(const char *prefix, int gaugeIndex, char *key, size_t size)
+{
+  snprintf(key, size, "%s%d", prefix, GAUGE_ORDER[gaugeIndex]);
+}
+
+void saveNumberColorSettings()
+{
+  prefs.begin("blueline", false);
+  for (int i = 0; i < GAUGE_COUNT; i++)
+  {
+    char key[16];
+    textColorKey("numCol", i, key, sizeof(key));
+    prefs.putInt(key, numberColors[i]);
+  }
+  prefs.end();
+}
+
+void saveTitleColorSettings()
+{
+  prefs.begin("blueline", false);
+  for (int i = 0; i < GAUGE_COUNT; i++)
+  {
+    char key[16];
+    textColorKey("titleCol", i, key, sizeof(key));
+    prefs.putInt(key, titleColors[i]);
+  }
   prefs.end();
 }
 

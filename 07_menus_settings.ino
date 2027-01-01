@@ -9,7 +9,7 @@ void showBleMenu()
   uint32_t highlight = getRingHighlightColor(mode);
   uint32_t inner = getRingInnerColor(mode);
 
-  createLabel(contentLayer, "BLE MENU", &Xolonium_pn4D32pt7b, highlight, 0, -150);
+  createHeadline("BLE MENU", MENU_HEADLINE_Y);
 
   if (bleMenuState == BLE_MENU_CONNECTING)
   {
@@ -29,7 +29,7 @@ void showBleMenu()
   {
     // One device at a time: PREV / CONNECT / NEXT, BACK below. Devices are
     // in scan order (most likely OBD adapter first, see scoreBleDevice).
-    createLabel(contentLayer, "SELECT DEVICE", &Xolonium_pn4D24pt7b, 0xFFFFFF, 0, -110);
+    createLabel(contentLayer, "SELECT DEVICE", &Xolonium_pn4D24pt7b, 0xFFFFFF, 0, -94);
 
     const int circleSize = 68;
     const int labelOffsetY = 50;
@@ -91,15 +91,15 @@ void showBleMenu()
 
   if (bleConnected && obdReady)
   {
-    createLabel(contentLayer, "CONNECTED", &Xolonium_pn4D24pt7b, 0x00FF80, 0, -95);
+    createLabel(contentLayer, "CONNECTED", &Xolonium_pn4D24pt7b, 0x00FF80, 0, -91);
   }
   else if (bleConnected)
   {
-    createLabel(contentLayer, "CONNECTED", &Xolonium_pn4D24pt7b, 0x00FF80, 0, -95);
+    createLabel(contentLayer, "CONNECTED", &Xolonium_pn4D24pt7b, 0x00FF80, 0, -91);
   }
   else
   {
-    createLabel(contentLayer, bleStatusText.c_str(), &Xolonium_pn4D18pt7b, 0xFFAA00, 0, -95);
+    createLabel(contentLayer, bleStatusText.c_str(), &Xolonium_pn4D18pt7b, 0xFFAA00, 0, -91);
   }
 
   // Adapter name intentionally hidden on the main BLE menu.
@@ -111,7 +111,6 @@ void showBleMenu()
   createCircleMenuButton(contentLayer, "B", "BACK",      316, 315, inner,     inner,     0xFFFFFF);
 }
 
-
 void showShiftSettings()
 {
   clearLayer(contentLayer);
@@ -121,17 +120,18 @@ void showShiftSettings()
   uint32_t highlight = getRingHighlightColor(mode);
   uint32_t inner = getRingInnerColor(mode);
 
-  createLabel(contentLayer, "SHIFT SETUP", &Xolonium_pn4D24pt7b, highlight, 0, -135);
+  // Short like its Settings button: "SHIFT SETUP" is too wide at this size.
+  createHeadline("SHIFT", MENU_HEADLINE_Y);
 
   bool editingShift = shiftEditField == SHIFT_EDIT_SHIFT;
 
   char shiftText[24];
   snprintf(shiftText, sizeof(shiftText), "SHIFT %d", shiftRpm);
-  createLabel(contentLayer, shiftText, &Xolonium_pn4D24pt7b, editingShift ? 0xFFFFFF : 0x666666, 0, -95);
+  createLabel(contentLayer, shiftText, &Xolonium_pn4D24pt7b, editingShift ? 0xFFFFFF : 0x666666, 0, -90);
 
   char startText[24];
   snprintf(startText, sizeof(startText), "LIGHTS %d", shiftLightStartRpm);
-  createLabel(contentLayer, startText, &Xolonium_pn4D24pt7b, editingShift ? 0x666666 : 0xFFFFFF, 0, -55);
+  createLabel(contentLayer, startText, &Xolonium_pn4D24pt7b, editingShift ? 0x666666 : 0xFFFFFF, 0, -56);
 
   // Preview on the same 32-dot arc as the RPM screen:
   // all dots at the shift point, only the first pair at the lights-start point.
@@ -179,8 +179,9 @@ void showSettings()
 {
   clearLayer(contentLayer);
 
-  // Neutral page: white title and white buttons, independent of the ring
-  // color. Only BLE (blue = connected), DEMO and LATENCY (green = on) light up, so
+  // Neutral page: white buttons, independent of the ring color; the headline
+  // has the same color as on the other settings pages.
+  // Only BLE (blue = connected), DEMO and LATENCY (green = on) light up, so
   // their state reads at a glance. Grey is kept for a button that really is
   // unavailable (DEMO while a car is connected).
   const uint32_t BTN_WHITE    = 0xFFFFFF;
@@ -189,7 +190,7 @@ void showSettings()
   // No ring on this page (see drawRings) and no connection status line (the
   // BLE button's color shows it), so the title sits higher and there is room
   // for a third row of buttons.
-  createLabel(contentLayer, "SETTINGS", &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, -175);
+  createHeadline("SETTINGS", -162);
 
   // 3 rows, 110 px apart. Rows 1-2 are 3 wide with ROTATE at the screen
   // center; row 3 is a centered pair.
@@ -278,9 +279,8 @@ void showNightSetup()
 
   int mode = getCurrentRingColor();
   uint32_t main = getRingMainColor(mode);
-  uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "NIGHT", &Xolonium_pn4D24pt7b, highlight, 0, -135);
+  createHeadline("NIGHT", MENU_HEADLINE_Y);
 
   char valueText[12];
   snprintf(valueText, sizeof(valueText), "%d %%", nightBrightnessPercent);
@@ -320,12 +320,12 @@ void showBatterySetup()
 
   int mode = getCurrentRingColor();
   uint32_t main = getRingMainColor(mode);
-  uint32_t highlight = getRingHighlightColor(mode);
 
   const int type = validBatteryType();
 
-  createLabel(contentLayer, "BATTERY TYPE", &Xolonium_pn4D24pt7b, highlight, 0, -135);
-  createLabel(contentLayer, BATTERY_TYPE_NAMES[type], &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, -95);
+  // Short like its Settings button: "BATTERY TYPE" is too wide at this size.
+  createHeadline("BATTERY", MENU_HEADLINE_Y);
+  createLabel(contentLayer, BATTERY_TYPE_NAMES[type], &Xolonium_pn4D32pt7b, 0xFFFFFF, 0, -88);
 
   // Resting voltage for a full gauge (4 bars), as a reminder.
   char fullText[24];
@@ -468,9 +468,9 @@ void showUnitsSetup()
   // Quantity name one step up (24 -> 32), unit one step up (32 -> 48).
   // Longest name, TIRE PRESSURE, is about 310 px wide at 32, inside the
   // round screen at that height.
-  createLabel(contentLayer, "UNITS", &Xolonium_pn4D48pt7b, highlight, 0, -145);
+  createHeadline("UNITS", MENU_HEADLINE_Y);
   createLabel(contentLayer, getUnitsItemName(unitsEditIndex), &Xolonium_pn4D32pt7b,
-              0xFFFFFF, 0, -85);
+              0xFFFFFF, 0, -82);
   createLabel(contentLayer, getUnitsItemValue(unitsEditIndex), &Xolonium_pn4D48pt7b,
               highlight, 0, -20);
 
@@ -489,10 +489,12 @@ void showUnitsSetup()
 }
 
 // SCREENS page button centers (screen pixels): three buttons on top, 110 px
-// apart like the Settings columns, and BACK centered below.
+// apart like the Settings columns, NUMBERS and BACK below.
 const int SCREENS_BTN_LEFT_X   = 123;
 const int SCREENS_BTN_RIGHT_X  = 343;
 const int SCREENS_BTN_CENTER_X = 233;
+const int SCREENS_BTN_NUMBERS_X = 176;
+const int SCREENS_BTN_BACK_X   = 290;
 const int SCREENS_BTN_TOP_Y    = 225;
 const int SCREENS_BTN_BOTTOM_Y = 330;
 
@@ -502,22 +504,23 @@ void showScreensSetup()
 
   int mode = getCurrentRingColor();
   uint32_t main = getRingMainColor(mode);
-  uint32_t highlight = getRingHighlightColor(mode);
 
-  createLabel(contentLayer, "SCREENS", &Xolonium_pn4D24pt7b, highlight, 0, -135);
+  createHeadline("SCREENS", MENU_HEADLINE_Y);
 
   bool shown = (hiddenScreensMask & (1UL << screensEditIndex)) == 0;
 
   createLabel(contentLayer, GAUGE_NAMES[screensEditIndex], &Xolonium_pn4D32pt7b,
-              shown ? 0xFFFFFF : 0x777777, 0, -95);
+              shown ? 0xFFFFFF : 0x777777, 0, -88);
   createLabel(contentLayer, shown ? "SHOWN" : "HIDDEN", &Xolonium_pn4D24pt7b,
               shown ? 0x00FF80 : 0x777777, 0, -58);
 
   // Swipe sideways to pick the gauge (see handleSwipe).
-  //   SHOW-HIDE / RING / COLOR
-  //          BACK
-  // RING turns the gauge's ring on (green) or off (white), saved immediately.
-  // COLOR opens the ring color page; grey and inactive while the ring is off.
+  //   SHOW-HIDE / RING / TITLE
+  //      NUMBERS / BACK
+  // RING opens the color page for the gauge's ring, with its on / off button.
+  // TITLE and NUMBERS open the same page for the title and number color. They
+  // are grey and inactive for a gauge without a title (All-In-One) or whose
+  // numbers are colored by the reading (see gaugeHasNumberColor).
   // The ring and button colors here follow that gauge (see ringColorScreenFor).
   // Touch areas in handleTap use these centers (x - 44, y - 37, 88 x 92).
   const int circleSize = 68;
@@ -536,36 +539,45 @@ void showScreensSetup()
                              &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, 0x00FF80, 0x00FF80, 0xFFFFFF);
   }
 
-  bool ringOn = (ringOffMask & (1UL << screensEditIndex)) == 0;
-
   createCircleButtonCustom(contentLayer, "R", "RING", SCREENS_BTN_CENTER_X, SCREENS_BTN_TOP_Y,
                            circleSize, labelOffsetY,
                            &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
-                           ringOn ? 0x00FF80 : 0xFFFFFF,
-                           ringOn ? 0x00FF80 : 0xFFFFFF, 0xFFFFFF);
+                           main, main, 0xFFFFFF);
 
-  createCircleButtonCustom(contentLayer, "C", "COLOR", SCREENS_BTN_RIGHT_X, SCREENS_BTN_TOP_Y,
+  const bool hasTitle = GAUGE_ORDER[screensEditIndex] != SCREEN_ALL_IN_ONE;
+  const uint32_t titleColor = hasTitle ? textColorFromMode(titleColors[screensEditIndex]) : 0x555555;
+
+  createCircleButtonCustom(contentLayer, "T", "TITLE", SCREENS_BTN_RIGHT_X, SCREENS_BTN_TOP_Y,
                            circleSize, labelOffsetY,
                            &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
-                           ringOn ? highlight : 0x555555,
-                           ringOn ? highlight : 0x555555,
-                           ringOn ? 0xFFFFFF : 0x555555);
+                           titleColor, titleColor, hasTitle ? 0xFFFFFF : 0x555555);
 
-  createCircleButtonCustom(contentLayer, "B", "BACK", SCREENS_BTN_CENTER_X, SCREENS_BTN_BOTTOM_Y,
+  const bool hasNumbers = gaugeHasNumberColor(GAUGE_ORDER[screensEditIndex]);
+  const uint32_t numberColor = hasNumbers ? textColorFromMode(numberColors[screensEditIndex]) : 0x555555;
+
+  createCircleButtonCustom(contentLayer, "N", "NUMBERS", SCREENS_BTN_NUMBERS_X, SCREENS_BTN_BOTTOM_Y,
+                           circleSize, labelOffsetY,
+                           &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b,
+                           numberColor, numberColor, hasNumbers ? 0xFFFFFF : 0x555555);
+
+  createCircleButtonCustom(contentLayer, "B", "BACK", SCREENS_BTN_BACK_X, SCREENS_BTN_BOTTOM_Y,
                            circleSize, labelOffsetY,
                            &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, main, main, 0xFFFFFF);
 }
 
 // =====================================================
-// RING page (Settings -> SCREENS -> COLOR)
+// RING page (Settings -> SCREENS -> RING, TITLE or NUMBERS)
 // =====================================================
 //
-// Ring color for the gauge picked on SCREENS (on/off is the SCREENS page's
-// RING button; this page only opens while the ring is on):
-//   PREV / NEXT      step through the 8 preset colors
-//   slider           any hue (custom; the white marker shows where)
+// Ring for the gauge picked on SCREENS:
+//   RING ON / OFF    between PREV and NEXT; picking a color turns the ring on
+//   slider           any hue, then white, then Synthwave
+//   PREV / NEXT      move the slider's marker one small step; hold to keep going
 //   OK               saves, CANCEL restores the color it had when opened
 // Changes preview live on the ring and are only saved on OK.
+// Opened with TITLE or NUMBERS it edits that color of the gauge instead
+// (colorPageTarget), previewed on this page's title, without Synthwave and
+// on / off.
 // Swipes are ignored here so dragging the slider can't change pages.
 //
 // Layout in screen pixels (center 233, 233):
@@ -573,12 +585,18 @@ void showScreensSetup()
 //   slider: 300 x 24 centered at y 275
 //   CANCEL (176,345)   OK (290,345)
 
-// Colors PREV / NEXT cycle through: every preset except OFF (the last one).
-const int RING_PRESET_COLOR_COUNT = RING_COLOR_COUNT - 1;
+// Where the preset colors sit on the slider. All are multiples of
+// RING_SLIDER_STEP_HUE, so PREV / NEXT land on them exactly.
+const int RING_PRESET_HUES[][2] = {
+  {RING_RED, 0}, {RING_YELLOW, 60}, {RING_GREEN, 120}, {RING_CYAN, 180},
+  {RING_BLUE, 204}, {RING_PURPLE, 270}, {RING_MAGENTA, 300}
+};
+const int RING_PRESET_HUE_COUNT = sizeof(RING_PRESET_HUES) / sizeof(RING_PRESET_HUES[0]);
 
 const int RING_PAGE_ARROW_Y    = 195;
 const int RING_PAGE_PREV_X     = 150;
 const int RING_PAGE_NEXT_X     = 316;
+const int RING_PAGE_ONOFF_X    = 233;
 const int RING_PAGE_CANCEL_X   = 176;
 const int RING_PAGE_OK_X       = 290;
 const int RING_PAGE_BOTTOM_Y   = 345;
@@ -587,15 +605,25 @@ const int RING_SLIDER_Y        = 275;   // center, screen pixels
 const int RING_SLIDER_W        = 300;
 const int RING_SLIDER_H        = 24;
 const int RING_SLIDER_LEFT     = 233 - RING_SLIDER_W / 2;   // 83
-const int RING_SLIDER_SEGMENTS = 30;    // 10 px each
+const int RING_SLIDER_SEGMENTS = 28;    // hue part, about 10 px each
+const int RING_SLIDER_END_W    = 15;    // white, and Synthwave (ring only), at the right end
+const int RING_SLIDER_STEP_HUE = 6;     // one PREV / NEXT step
+const unsigned long RING_SLIDER_REPEAT_MS = 60;   // between steps while PREV / NEXT is held
 
 // A drag must start in this band (a bit bigger than the slider itself).
 const int RING_SLIDER_TOUCH_TOP    = 252;
 const int RING_SLIDER_TOUCH_BOTTOM = 300;
 
+#define COLOR_PAGE_RING    0
+#define COLOR_PAGE_TITLE   1
+#define COLOR_PAGE_NUMBERS 2
+int colorPageTarget = COLOR_PAGE_RING;
+lv_obj_t *ringPageHeadline = nullptr;   // shows the color being picked (not for the ring)
+
 int ringEditOriginalColor = RING_CYAN;
+uint32_t ringEditOriginalOffMask = 0;
 bool ringSliderDragging = false;
-int ringSliderLastHue = -1;
+int ringSliderLastMode = -1;
 unsigned long ringSliderLastDrawMs = 0;
 
 // Live object on the RING page, moved while dragging instead of rebuilding
@@ -607,17 +635,95 @@ int ringPageEditedScreen()
   return GAUGE_ORDER[screensEditIndex];
 }
 
+// Title color of the page being shown: the gauge's own, or cyan on Settings
+// pages.
+uint32_t getTitleColor()
+{
+  int gaugeIndex = gaugeOrderIndex(currentScreen);
+  return textColorFromMode(gaugeIndex >= 0 ? titleColors[gaugeIndex] : RING_CYAN);
+}
+
+// The color being edited (the ring's also while the ring is off).
+int getRingPageColor()
+{
+  if (colorPageTarget == COLOR_PAGE_TITLE) return titleColors[screensEditIndex];
+  if (colorPageTarget == COLOR_PAGE_NUMBERS) return numberColors[screensEditIndex];
+  return getStoredRingColor(ringPageEditedScreen());
+}
+
+void applyRingPageColor(int mode)
+{
+  if (colorPageTarget == COLOR_PAGE_TITLE)
+  {
+    titleColors[screensEditIndex] = wrapRingColor(mode);
+  }
+  else if (colorPageTarget == COLOR_PAGE_NUMBERS)
+  {
+    numberColors[screensEditIndex] = wrapRingColor(mode);
+  }
+  else
+  {
+    applyRingColorForScreen(ringPageEditedScreen(), mode);
+  }
+}
+
+// Width of the hue part of the slider.
+int ringSliderHueWidth()
+{
+  return RING_SLIDER_W - RING_SLIDER_END_W * (colorPageTarget == COLOR_PAGE_RING ? 2 : 1);
+}
+
 int ringSliderHueFromX(int x)
 {
-  int hue = (x - RING_SLIDER_LEFT) * 360 / RING_SLIDER_W;
+  int hue = (x - RING_SLIDER_LEFT) * 360 / ringSliderHueWidth();
   if (hue < 0) hue = 0;
   if (hue > 359) hue = 359;
   return hue;
 }
 
-int ringSliderXFromHue(int hue)
+// Color under the finger: white or Synthwave at the right end, else a custom hue.
+int ringSliderModeFromX(int x)
 {
-  return RING_SLIDER_LEFT + hue * RING_SLIDER_W / 360;
+  const int endX = RING_SLIDER_LEFT + ringSliderHueWidth();
+
+  if (x < endX) return RING_CUSTOM_BASE + ringSliderHueFromX(x);
+  if (colorPageTarget == COLOR_PAGE_RING && x >= endX + RING_SLIDER_END_W) return RING_SYNTHWAVE;
+  return RING_WHITE;
+}
+
+// Hue of a custom or preset color; -1 for white and Synthwave.
+int ringHueFromMode(int mode)
+{
+  if (isCustomRing(mode)) return customRingHue(mode);
+
+  for (int i = 0; i < RING_PRESET_HUE_COUNT; i++)
+  {
+    if (RING_PRESET_HUES[i][0] == mode) return RING_PRESET_HUES[i][1];
+  }
+
+  return -1;
+}
+
+// The preset at exactly this hue, else the custom color.
+int ringModeFromHue(int hue)
+{
+  for (int i = 0; i < RING_PRESET_HUE_COUNT; i++)
+  {
+    if (RING_PRESET_HUES[i][1] == hue) return RING_PRESET_HUES[i][0];
+  }
+
+  return RING_CUSTOM_BASE + hue;
+}
+
+// Where a color sits on the slider.
+int ringSliderXFromMode(int mode)
+{
+  const int endX = RING_SLIDER_LEFT + ringSliderHueWidth();
+  const int hue = ringHueFromMode(mode);
+
+  if (hue >= 0) return RING_SLIDER_LEFT + hue * ringSliderHueWidth() / 360;
+  if (mode == RING_SYNTHWAVE) return endX + RING_SLIDER_END_W * 3 / 2;
+  return endX + RING_SLIDER_END_W / 2;   // white
 }
 
 bool isInRingSliderZone(int x, int y)
@@ -626,19 +732,21 @@ bool isInRingSliderZone(int x, int y)
          y >= RING_SLIDER_TOUCH_TOP && y <= RING_SLIDER_TOUCH_BOTTOM;
 }
 
-void createRingSliderMarker(int hue)
+void createRingSliderMarker(int mode)
 {
   // White bar standing out above and below the hue strip.
   ringPageMarker = createSolidRect(contentLayer, 6, RING_SLIDER_H + 16,
-                                   ringSliderXFromHue(hue) - 233, RING_SLIDER_Y - 233,
+                                   ringSliderXFromMode(mode) - 233, RING_SLIDER_Y - 233,
                                    0xFFFFFF, LV_OPA_COVER, 3);
 }
 
-void openRingSetup()
+void openRingSetup(int target)
 {
-  ringEditOriginalColor = getRingColorForScreen(ringPageEditedScreen());
+  colorPageTarget = target;
+  ringEditOriginalOffMask = ringOffMask;
+  ringEditOriginalColor = getRingPageColor();
   ringSliderDragging = false;
-  ringSliderLastHue = -1;
+  ringSliderLastMode = -1;
   currentScreen = SCREEN_RING_SETUP;
   redrawUI();
 }
@@ -647,11 +755,24 @@ void closeRingSetup(bool keep)
 {
   if (keep)
   {
-    saveRingSettings();
+    if (colorPageTarget == COLOR_PAGE_TITLE)
+    {
+      saveTitleColorSettings();
+    }
+    else if (colorPageTarget == COLOR_PAGE_NUMBERS)
+    {
+      saveNumberColorSettings();
+    }
+    else
+    {
+      saveRingSettings();
+      saveScreenSettings();   // ring on / off
+    }
   }
   else
   {
-    applyRingColorForScreen(ringPageEditedScreen(), ringEditOriginalColor);
+    applyRingPageColor(ringEditOriginalColor);
+    ringOffMask = ringEditOriginalOffMask;
   }
 
   ringSliderDragging = false;
@@ -659,57 +780,101 @@ void closeRingSetup(bool keep)
   redrawUI();
 }
 
-// PREV (-1) / NEXT (+1) through the 8 preset colors (OFF is the SCREENS
-// page's RING button). From a custom color, NEXT goes to the first preset
-// and PREV to the last.
-void stepRingPreset(int direction)
+// Ring on / off for the gauge being edited; its color is kept.
+void toggleRingPageOnOff()
 {
-  int screen = ringPageEditedScreen();
-  int mode = getRingColorForScreen(screen);
-
-  if (mode < 0 || mode >= RING_PRESET_COLOR_COUNT)   // custom, or none known
-  {
-    mode = direction > 0 ? 0 : RING_PRESET_COLOR_COUNT - 1;
-  }
-  else
-  {
-    mode = (mode + direction + RING_PRESET_COLOR_COUNT) % RING_PRESET_COLOR_COUNT;
-  }
-
-  applyRingColorForScreen(screen, mode);
+  ringOffMask ^= (1UL << screensEditIndex);
   redrawUI();
 }
 
-// Slider drag: recolor only the ring and the marker, at most every 30 ms.
+// A color picked while the ring is off turns it on, so the pick is visible.
+void turnRingOnForPick()
+{
+  if (colorPageTarget == COLOR_PAGE_RING)
+  {
+    ringOffMask &= ~(1UL << screensEditIndex);
+  }
+}
+
+// Shows a color picked on the slider: only the ring (or the page title) and
+// the marker change. The rest of the page follows with the next redrawUI().
+void showRingSliderPick(int mode)
+{
+  ringSliderLastMode = mode;
+  applyRingPageColor(mode);
+  turnRingOnForPick();
+
+  if (colorPageTarget == COLOR_PAGE_RING)
+  {
+    drawRings();
+  }
+  else if (ringPageHeadline != nullptr)
+  {
+    lv_obj_set_style_text_color(ringPageHeadline, lv_color_hex(textColorFromMode(mode)), LV_PART_MAIN);
+  }
+
+  if (ringPageMarker == nullptr)
+  {
+    createRingSliderMarker(mode);
+  }
+  else
+  {
+    lv_obj_align(ringPageMarker, LV_ALIGN_CENTER, ringSliderXFromMode(mode) - 233, RING_SLIDER_Y - 233);
+  }
+}
+
+// PREV (-1) / NEXT (+1): one small step along the slider, through the hues,
+// white and Synthwave (ring only), then around to the other end.
+void stepRingSlider(int direction)
+{
+  const int lastHue = 360 - RING_SLIDER_STEP_HUE;
+  const int lastMode = colorPageTarget == COLOR_PAGE_RING ? RING_SYNTHWAVE : RING_WHITE;
+  const int mode = getRingPageColor();
+  const int hue = ringHueFromMode(mode);
+  int next;
+
+  if (hue < 0)   // white or Synthwave
+  {
+    if (direction > 0) next = mode == lastMode || lastMode == RING_WHITE ? RING_RED : lastMode;
+    else               next = mode == RING_SYNTHWAVE ? RING_WHITE : ringModeFromHue(lastHue);
+  }
+  else if (direction > 0)
+  {
+    const int nextHue = (hue / RING_SLIDER_STEP_HUE + 1) * RING_SLIDER_STEP_HUE;
+    next = nextHue >= 360 ? RING_WHITE : ringModeFromHue(nextHue);
+  }
+  else
+  {
+    next = hue == 0 ? lastMode
+                    : ringModeFromHue((hue - 1) / RING_SLIDER_STEP_HUE * RING_SLIDER_STEP_HUE);
+  }
+
+  showRingSliderPick(next);
+}
+
+// Slider drag: recolor only the ring (or the title) and the marker, at most every 30 ms.
 // force = always apply (touch down and release). The rest of the page is
 // rebuilt on release.
 void dragRingSlider(int x, bool force)
 {
-  int hue = ringSliderHueFromX(x);
+  const int mode = ringSliderModeFromX(x);
   unsigned long now = millis();
 
   if (!force)
   {
-    if (hue == ringSliderLastHue) return;
+    if (mode == ringSliderLastMode) return;
     if (now - ringSliderLastDrawMs < 30) return;
   }
 
-  ringSliderLastHue = hue;
   ringSliderLastDrawMs = now;
+  showRingSliderPick(mode);
+}
 
-  int mode = RING_CUSTOM_BASE + hue;
-  applyRingColorForScreen(ringPageEditedScreen(), mode);
-
-  drawRings();
-
-  if (ringPageMarker == nullptr)
-  {
-    createRingSliderMarker(hue);
-  }
-  else
-  {
-    lv_obj_align(ringPageMarker, LV_ALIGN_CENTER, ringSliderXFromHue(hue) - 233, RING_SLIDER_Y - 233);
-  }
+// One colored block of the slider, by its left edge.
+void drawRingSliderPart(int left, int width, uint32_t color)
+{
+  createSolidRect(contentLayer, width, RING_SLIDER_H, left - (LCD_WIDTH - width) / 2,
+                  RING_SLIDER_Y - 233, color, LV_OPA_COVER, 0);
 }
 
 void showRingSetup()
@@ -722,9 +887,17 @@ void showRingSetup()
   uint32_t highlight = getRingHighlightColor(mode);
   uint32_t inner = getRingInnerColor(mode);
 
-  createLabel(contentLayer, "RING", &Xolonium_pn4D24pt7b, highlight, 0, -135);
+  const int editedColor = getRingPageColor();
+
+  ringPageHeadline = createHeadline(colorPageTarget == COLOR_PAGE_TITLE ? "TITLE" :
+                                    colorPageTarget == COLOR_PAGE_NUMBERS ? "NUMBERS" : "RING",
+                                    MENU_HEADLINE_Y);
+  if (colorPageTarget != COLOR_PAGE_RING)
+  {
+    lv_obj_set_style_text_color(ringPageHeadline, lv_color_hex(textColorFromMode(editedColor)), LV_PART_MAIN);
+  }
   createLabel(contentLayer, GAUGE_NAMES[screensEditIndex], &Xolonium_pn4D32pt7b,
-              0xFFFFFF, 0, -95);
+              0xFFFFFF, 0, -88);
 
   // PREV  NEXT
   const int arrowSize = 60;
@@ -737,24 +910,44 @@ void showRingSetup()
                            arrowSize, arrowLabelOffsetY,
                            &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, highlight, highlight, 0xFFFFFF);
 
-  // Hue strip: 30 segments of 10 px, red -> yellow -> green -> cyan -> blue
-  // -> magenta, each colored by the hue at its center.
-  const int segmentW = RING_SLIDER_W / RING_SLIDER_SEGMENTS;
+  // RING ON (green) / RING OFF (white)
+  if (colorPageTarget == COLOR_PAGE_RING)
+  {
+    const bool ringOn = (ringOffMask & (1UL << screensEditIndex)) == 0;
+    const uint32_t onOffColor = ringOn ? 0x00FF80 : 0xFFFFFF;
+
+    createCircleButtonCustom(contentLayer, "R", ringOn ? "RING ON" : "RING OFF",
+                             RING_PAGE_ONOFF_X, RING_PAGE_ARROW_Y, arrowSize, arrowLabelOffsetY,
+                             &Xolonium_pn4D24pt7b, &Xolonium_pn4D18pt7b, onOffColor, onOffColor, 0xFFFFFF);
+  }
+
+  // Slider: red -> yellow -> green -> cyan -> blue -> magenta -> red, each
+  // segment colored by the hue at its center, then white. On the ring page
+  // the last part shows the colors of Synthwave.
+  const int hueWidth = ringSliderHueWidth();
 
   for (int i = 0; i < RING_SLIDER_SEGMENTS; i++)
   {
-    int centerX = RING_SLIDER_LEFT + i * segmentW + segmentW / 2;
-    uint32_t color = hueToRgb(ringSliderHueFromX(centerX));
-
-    createSolidRect(contentLayer, segmentW, RING_SLIDER_H, centerX - 233, RING_SLIDER_Y - 233,
-                    color, LV_OPA_COVER, 0);
+    const int left = RING_SLIDER_LEFT + i * hueWidth / RING_SLIDER_SEGMENTS;
+    const int right = RING_SLIDER_LEFT + (i + 1) * hueWidth / RING_SLIDER_SEGMENTS;
+    drawRingSliderPart(left, right - left, hueToRgb(ringSliderHueFromX((left + right) / 2)));
   }
 
-  // The marker shows where a custom color sits; presets have none.
-  if (isCustomRing(mode))
+  const int endX = RING_SLIDER_LEFT + hueWidth;
+  drawRingSliderPart(endX, RING_SLIDER_END_W, 0xFFFFFF);
+
+  if (colorPageTarget == COLOR_PAGE_RING)
   {
-    createRingSliderMarker(customRingHue(mode));
+    const uint32_t synthwaveColors[] = {0xFF00FF, 0x8000FF, 0x00FFFF};
+    const int partW = RING_SLIDER_END_W / 3;
+
+    for (int i = 0; i < 3; i++)
+    {
+      drawRingSliderPart(endX + RING_SLIDER_END_W + i * partW, partW, synthwaveColors[i]);
+    }
   }
+
+  createRingSliderMarker(editedColor);
 
   // CANCEL / OK
   const int circleSize = 68;

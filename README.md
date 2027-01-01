@@ -4,7 +4,20 @@
 
 BlueLine One is a DIY automotive gauge developed by Edge 3D Solutions. It combines a 1.75-inch round AMOLED touchscreen with a compatible Bluetooth Low Energy (BLE) OBD-II adapter to display live vehicle data in a customizable interface.
 
-> **Version: `2027.01.03`** — Pedals screen, fuel left in gallons or liters, a faster Bluetooth link and support for ESP32 board package 4.0.0. Developed primarily for the Mazda MX-5 ND. Compatibility with other vehicles and adapters varies.
+> **Version: `2027.01.04`** — Title and number colors for each gauge, a new color slider and matching titles on every screen. Developed primarily for the Mazda MX-5 ND. Compatibility with other vehicles and adapters varies.
+
+## What's New in 2027.01.04
+
+- Each gauge can have its own title color (**Settings → SCREENS → TITLE**). Titles are cyan by default and no longer follow the ring color.
+- Number colors can be chosen for the All-In-One (AIO), RPM, Speed, TPS, Airflow, MPG and Pedals gauges (**Settings → SCREENS → NUMBERS**). They are white by default.
+- New color slider for rings, titles and numbers, with White on all three and Synthwave for rings. **PREV/NEXT** move along the slider in small steps; hold to keep moving.
+- The ring on/off switch is now on the ring color page, and the **COLOR** button is now called **RING**.
+- All gauge and settings titles are the same size. Fuel and Pedals titles sit at the same height as the other gauges.
+- The fuel bar sits lower on the Fuel screen.
+- TPMS pressures are green, yellow or red, matching the line under each one, and sit closer to that line.
+- The Speed number is white and MPH/KPH is cyan by default.
+- The Airflow number no longer changes color with the reading.
+- On the first start, Fuel and Pedals rings still on the default cyan take Intake Air's ring color and on/off setting, once.
 
 ## What's New in 2027.01.03
 
@@ -232,7 +245,7 @@ Double-tap brightness changes apply globally but are intentionally not triggered
 |---|---|
 | BLE | Scan, connect, reconnect or forget a BLE adapter |
 | SHIFT | Configure RPM shift-light start and shift RPM |
-| SCREENS | Show/hide gauges, enable/disable rings and customize colors |
+| SCREENS | Show/hide gauges and set ring, title and number colors for each gauge |
 | BATTERY | Select Lead Acid, AGM or LiFePO4 voltage thresholds |
 | ROTATE | Toggle display orientation |
 | UNITS | Select measurement units |
@@ -263,11 +276,22 @@ Go to **Settings → SHIFT**. Set the RPM at which shift lights begin and the de
 
 As RPM rises, paired shift-light dots illuminate progressively from both ends toward the top; the leading pair fades in gradually. At the configured shift RPM, the RPM and AIO screens display a prominent red shift alert. Select thresholds appropriate for your vehicle.
 
-### Ring Colors and Gauge Visibility
+### Gauge Visibility and Colors
 
-Open **Settings → SCREENS** and swipe horizontally to select a gauge. Use **SHOW/HIDE** to change its visibility, **RING** to toggle its ring and **COLOR** to customize the ring while enabled.
+Open **Settings → SCREENS** and swipe horizontally to select a gauge. Each gauge has its own settings:
 
-Color presets include Cyan, Blue, Red, Yellow, Green, Purple, Magenta and Synthwave. A hue slider allows custom colors. Use **PREV/NEXT** to browse presets, **OK** to save or **CANCEL** to discard edits. Turning the ring off retains its color for later use.
+| Button | Function |
+|---|---|
+| SHOW / HIDE | Include the gauge in the swipe rotation or leave it out |
+| RING | Turn the ring on or off and choose its color |
+| TITLE | Choose the title color. On Speed, MPH/KPH follows it. Not available for AIO, which has no title. |
+| NUMBERS | Choose the number color for AIO, RPM, Speed, TPS, Airflow, MPG (instant value) and Pedals |
+
+**NUMBERS** is unavailable for Coolant, Intake Air, Battery, TPMS and Fuel, because their numbers change color with the reading. The MPG average also keeps its automatic color.
+
+The three color pages share the same slider: all hues, then White, then Synthwave (rings only). Tap or drag the slider, or use **PREV/NEXT** to move in small steps; hold either button to keep moving. Select **OK** to save or **CANCEL** to discard edits. Turning the ring off retains its color for later use, and picking a color while the ring is off turns it on.
+
+Settings pages always have cyan titles.
 
 ### Units
 
@@ -429,7 +453,8 @@ If duplicate libraries are installed, move unused copies entirely outside the Ar
 
 | Version | Summary |
 |---|---|
-| **2027.01.03** | Pedals screen, fuel left and FUEL SCREEN units, faster Bluetooth link, font freeze fix, ESP32 board package 4.0.0 |
+| **2027.01.04** | Title and number colors for each gauge, color slider with White and Synthwave, matching titles, lower fuel bar, TPMS warning colors |
+| 2027.01.03 | Pedals screen, fuel left and FUEL SCREEN units, faster Bluetooth link, font freeze fix, ESP32 board package 4.0.0 |
 | 2027.01.02 | Modular firmware, high-speed `0x202` reception, redesigned AIO, smoother animations and adjustable manual Day/Night brightness |
 | 2027.01.01 / v156.1 development baseline | Tail-light-based automatic brightness using `0x09A`, with Medium, Bright and Auto modes |
 | v155 development baseline | Community-contributed dual-core firmware, updated settings, fuel gauge and CAN sniffer |
