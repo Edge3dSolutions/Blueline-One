@@ -127,7 +127,7 @@ The following settings were successfully used to compile and upload the modular 
 | Arduino IDE setting | Tested value |
 |---|---|
 | Board | **Waveshare ESP32-S3-Touch-AMOLED-1.8** |
-| USB CDC On Boot | Disabled |
+| USB CDC On Boot | **Enabled** |
 | CPU Frequency | 240MHz (WiFi) |
 | Core Debug Level | None |
 | USB DFU On Boot | Disabled |
@@ -136,8 +136,8 @@ The following settings were successfully used to compile and upload the modular 
 | Flash Mode | QIO 80MHz |
 | Arduino Runs On | Core 1 |
 | USB Firmware MSC On Boot | Disabled |
-| Partition Scheme | **Huge APP (3MB No OTA/1MB SPIFFS)** |
-| PSRAM | Enabled |
+| Partition Scheme | **16M Flash (3MB APP/9.9MB FATFS)** |
+| PSRAM | Disabled |
 | Upload Mode | UART0 / Hardware CDC |
 | Upload Speed | 921600 |
 | USB Mode | Hardware CDC and JTAG |
@@ -145,9 +145,9 @@ The following settings were successfully used to compile and upload the modular 
 
 **Board selection note:** the physical BlueLine One display is the 1.75-inch model. The Waveshare 1.8-inch board profile is a tested build configuration, not a claim that the two boards are hardware-identical. The project's `pin_config.h` specifies the actual 466 × 466 display and touch pins.
 
-An alternative is **ESP32S3 Dev Module** (not `ESP32 Dev Module`), which also compiled successfully during development. For the generic S3 profile, use 16 MB flash, OPI PSRAM, Huge APP, 240 MHz CPU, Arduino on Core 1 and a suitable USB upload configuration. Upload speed can be reduced to 460800 if needed.
+An alternative is **ESP32S3 Dev Module** (not `ESP32 Dev Module`), which also compiled successfully during development. For the generic S3 profile, use 16 MB flash, the 16M Flash (3MB APP/9.9MB FATFS) partition scheme, PSRAM disabled, USB CDC On Boot enabled, 240 MHz CPU and Arduino on Core 1. Upload speed can be reduced to 460800 if needed.
 
-The Huge APP partition provides 3 MiB of application storage and does not support standard dual-partition OTA updates. USB CDC On Boot is disabled in the tested Waveshare profile; USB Serial Monitor diagnostics may require enabling it or using the appropriate UART connection. Verify this separately if using the diagnostic tools.
+The 16M Flash (3MB APP/9.9MB FATFS) partition scheme provides 3 MiB of application storage and does not support standard dual-partition OTA updates. USB CDC On Boot sends Serial Monitor output over the USB-C cable, so keep it enabled when using the diagnostic tools. The board has PSRAM, but the firmware does not use it.
 
 ## Project Structure
 
@@ -196,7 +196,7 @@ The generated font and image C files in `src/` are required. Existing repository
 2. Extract the files into a folder named `Blueline_One` (matching `Blueline_One.ino`).
 3. Open `Blueline_One.ino` in Arduino IDE. The numbered source files should appear as additional tabs.
 4. Install the required board package and libraries.
-5. Apply the tested board settings, especially the ESP32-S3 board selection, Huge APP partition and PSRAM configuration.
+5. Apply the tested board settings, especially the ESP32-S3 board selection, partition scheme and USB CDC On Boot.
 6. Connect the display with a data-capable USB-C cable and select the available serial port.
 7. Click Verify, then Upload. Allow the board to restart and complete startup.
 8. Configure the BLE adapter and display through Settings.
@@ -393,13 +393,13 @@ Use read-only diagnostic requests when testing. Normal polling/broadcast listeni
 | `BLE.h: No such file or directory` | Update the ESP32 board package to 4.0.0 or newer and select a compatible ESP32-S3 board. |
 | `multiple definition of splash_image` | Delete `splash_image.c` from the main sketch folder. The copy in `src/Images/` is the one to keep. |
 | `QSPI_D0` errors in SensorLib / `SensorBHI260AP.hpp` | Check board selection. The Waveshare 1.91-inch profile produced a macro-name collision with SensorLib during development. Use the tested 1.8-inch profile or the generic ESP32S3 Dev Module. |
-| `dram0_0_seg` overflow / DRAM does not fit | Confirm the board is ESP32-S3, not the original ESP32 Dev Module, and PSRAM is configured appropriately before changing buffer sizes. |
-| Sketch too big / text section exceeds available space | Select Huge APP (3MB No OTA/1MB SPIFFS). |
+| `dram0_0_seg` overflow / DRAM does not fit | Confirm the board is ESP32-S3, not the original ESP32 Dev Module, before changing buffer sizes. |
+| Sketch too big / text section exceeds available space | Select the 16M Flash (3MB APP/9.9MB FATFS) partition scheme, or another with at least 3 MB for the app. |
 | Redefinition of `setup()`, `loop()` or other symbols | Remove older complete sketches from the active folder; retain all 11 current modular tabs. |
 | Missing fonts / splash linker errors | Ensure the full `src/Fonts/` and `src/Images/` directories are present. |
 | `XPowersLib.h` or touch library missing | Install XPowersLib and SensorLib; check library versions. |
 | USB serial port busy or missing | Close Serial Monitor/Plotter, reconnect the board and reselect its port. Try a lower upload speed if needed. |
-| Serial Monitor has no output | Check USB CDC On Boot and the USB/UART connection used for diagnostics. The tested upload profile has USB CDC On Boot disabled. |
+| Serial Monitor has no output | Check USB CDC On Boot and the USB/UART connection used for diagnostics. USB CDC On Boot must be enabled for output over USB-C. |
 | Touch or navigation unresponsive immediately after startup | Allow startup and BLE initialization to complete; test again before changing refresh timing. |
 | Live gauges missing data | Check ignition, adapter connection, supported PIDs and CAN compatibility. Try Demo mode to isolate UI issues. |
 
